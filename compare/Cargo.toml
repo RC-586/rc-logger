@@ -1,0 +1,23 @@
+# Separate from rc-logger so that its users and tests never build these loggers.
+[package]
+name = "compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+rc-logger = { path = ".." }
+
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+env_logger = { version = "0.11", default-features = false }
+fern = "0.7"
+flexi_logger = "0.32"
+log = "0.4"
+log4rs = { version = "1.4", default-features = false, features = ["file_appender", "pattern_encoder"] }
+simplelog = "0.12"
+spdlog-rs = { version = "0.6", features = ["source-location"] }
+time = { version = "0.3", features = ["macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["chrono"] }

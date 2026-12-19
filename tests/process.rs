@@ -1,0 +1,83 @@
+//! Behaviour that involves the whole process. Each case runs in a child process
+//! whose `main` is the case itself.
+
+use rc_logger::*;
+use std::io::{Write, stderr};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio, exit};
+use std::thread;
+use std::time::Duration;
+
+const CASE: &str = "RC_LOGGER_TEST_CASE";
+const PATH: &str = "RC_LOGGER_TEST_PATH";
+
+fn main() {
+    if let Ok(case) = std::env::var(CASE) {
+        let path = PathBuf::from(std::env::var(PATH).unwrap());
+        return match case.as_str() {
+            "return" => buffered_lines(&path),
+            "panic" => {
+                buffered_lines(&path);
+                panic!("expected by this test");
+            }
+            "stderr" => log_while_holding_stderr(&path),
+            _ => unreachable!(),
+        };
+    }
+
+    // Buffered lines reach the file when `main` returns or panics.
+    let (status, text) = run("return");
+    assert!(status.success());
+    assert_eq!(text.lines().count(), 10, "lines after main returned");
+    let (status, text) = run("panic");
+    assert!(!status.success());
+    assert_eq!(text.lines().count(), 10, "lines after main panicked");
+
+    let (status, text) = run("stderr");
+    assert!(status.success(), "deadlock");
+    assert_eq!(text.lines().count(), 4000);
+
+    println!("process tests ok");
+}
+
+fn run(case: &str) -> (ExitStatus, String) {
+    let name = format!("rc-logger-{}-{case}.log", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_file(&path); // process ids are reused
+    let status = Command::new(std::env::current_exe().unwrap())
+        .env(CASE, case)
+        .env(PATH, &path)
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(path);
+    (status, text)
+}
+
+fn buffered_lines(path: &Path) {
+    logger_init(path, false).unwrap();
+    logger_auto_flush(false);
+    (0..10).for_each(|i| log_info!("line {i}"));
+}
+
+/// One thread logs while it holds the stderr lock, others log normally.
+fn log_while_holding_stderr(path: &Path) {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(10));
+        exit(1);
+    });
+    logger_init(path, true).unwrap();
+    thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0..1000 {
+                let mut stderr = stderr().lock();
+                let _ = stderr.write_all(b"the program's own output\n");
+                log_info!("holding stderr {i}");
+            }
+        });
+        for _ in 0..3 {
+            s.spawn(|| (0..1000).for_each(|i| log_info!("line {i}")));
+        }
+    });
+}

@@ -1,0 +1,27 @@
+[package]
+name = "rc-logger"
+version = "0.1.0"
+edition = "2024"
+description = "A simple, fast, thread-safe rust logger."
+readme = "README.md"
+license = "MIT"
+keywords = ["logger", "logging", "log", "file", "thread-safe"]
+categories = ["development-tools::debugging"]
+rust-version = "1.85"
+repository = "https://github.com/RC-586/rc-logger"
+include = ["/src", "/tests", "/examples", "/benches", "/README.md", "/LICENSE"]
+
+# Local time; on Windows the logger calls the system directly.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[[bench]]
+name = "logger"
+harness = false
+
+[[test]]
+name = "process"
+harness = false # needs a real `main` to return from
