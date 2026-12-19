@@ -135,7 +135,13 @@ fn init_again_switches_file_and_appends() {
 #[test]
 fn failed_init_returns_error_and_keeps_logger() {
     let (_turn, path) = start("failed");
-    assert!(logger_init(path.join("not-a-dir").join("x.log"), false).is_err());
+    let bad = path.join("not-a-dir").join("x.log");
+    let error = logger_init(&bad, false).unwrap_err();
+    assert!(matches!(&error, LoggerError::Open { path, .. } if *path == bad));
+    assert!(error.to_string().contains(&*bad.to_string_lossy()));
+    assert!(std::error::Error::source(&error).is_some());
+    let text = error.to_string();
+    assert_eq!(std::io::Error::from(error).to_string(), text);
     log_info!("still here");
     assert!(read(&path).ends_with("still here\n"));
 }

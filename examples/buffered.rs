@@ -14,5 +14,6 @@ fn main() -> std::io::Result<()> {
     println!("logged 100000 lines in {:?}", start.elapsed());
 
     // Only needed to see write errors, or before `std::process::exit`.
-    logger_flush()
+    logger_flush()?;
+    Ok(())
 }

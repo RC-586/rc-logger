@@ -1,0 +1,242 @@
+//! Failing writes. These need access to the open file to make it fail.
+
+use super::*;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+
+static TURN: Mutex<()> = Mutex::new(());
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+static LOST: AtomicU64 = AtomicU64::new(0);
+
+/// Takes the global logger for one test, logging to `path`.
+struct Test {
+    path: PathBuf,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Test {
+    fn start(name: &str) -> Self {
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = temp(name);
+        logger_init(&path, false).unwrap();
+        logger_auto_flush(true);
+        let _ = logger_flush(); // forget errors of the previous test
+        CALLS.store(0, Relaxed);
+        LOST.store(0, Relaxed);
+        logger_on_error(count);
+        Test { path, _turn }
+    }
+
+    fn text(&self) -> String {
+        std::fs::read_to_string(&self.path).unwrap()
+    }
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn temp(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("rc-logger-{}-{name}.log", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+/// Writing to a file that is only open for reading fails on every system.
+fn break_file() {
+    let exe = std::env::current_exe().unwrap();
+    lock(&OUTPUT).file = Some(File::open(exe).unwrap());
+}
+
+fn count(error: &LoggerError) {
+    CALLS.fetch_add(1, Relaxed);
+    if let LoggerError::Write { lost_lines, .. } = error {
+        LOST.fetch_add(*lost_lines, Relaxed);
+    }
+}
+
+/// The number of lines `logger_flush` reports as lost.
+fn lost_lines() -> u64 {
+    match logger_flush() {
+        Err(LoggerError::Write { lost_lines, .. }) => lost_lines,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn handler_is_called_once_per_failure_and_again_after_recovery() {
+    let test = Test::start("once");
+    break_file();
+    log_info!("lost");
+    log_info!("lost");
+    assert_eq!((CALLS.load(Relaxed), LOST.load(Relaxed)), (1, 1));
+    assert_eq!(lost_lines(), 2);
+    logger_flush().unwrap(); // reported only once
+
+    logger_init(&test.path, false).unwrap();
+    log_info!("works again");
+    logger_flush().unwrap();
+    break_file();
+    log_info!("lost");
+    assert_eq!(CALLS.load(Relaxed), 2);
+    assert_eq!(lost_lines(), 1);
+    assert!(test.text().ends_with("works again\n") && test.text().lines().count() == 1);
+}
+
+#[test]
+fn buffered_lines_are_counted_when_lost() {
+    let _test = Test::start("buffered");
+    logger_auto_flush(false);
+    (0..10).for_each(|i| log_info!("{i}"));
+    break_file();
+    assert_eq!(lost_lines(), 10);
+    assert_eq!((CALLS.load(Relaxed), LOST.load(Relaxed)), (1, 10));
+}
+
+#[test]
+fn handler_may_use_every_function() {
+    fn handler(error: &LoggerError) {
+        count(error);
+        log_info!("inside");
+        log_error!("inside");
+        logger_auto_flush(false);
+        logger_auto_flush(true);
+        logger_set_level(logger_get_level());
+        assert_eq!(lost_lines(), 3);
+        logger_on_error(count);
+    }
+    let _test = Test::start("reentrant");
+    logger_on_error(handler);
+    break_file();
+    log_info!("lost");
+    assert_eq!(CALLS.load(Relaxed), 1);
+    logger_flush().unwrap();
+}
+
+#[test]
+fn handler_can_switch_to_a_backup_file() {
+    static BACKUP: Mutex<Option<PathBuf>> = Mutex::new(None);
+    fn handler(error: &LoggerError) {
+        count(error);
+        let path = BACKUP.lock().unwrap().clone().unwrap();
+        logger_init(path, false).unwrap();
+        log_warn!("switched");
+    }
+    let _test = Test::start("original");
+    let backup = temp("backup");
+    *BACKUP.lock().unwrap() = Some(backup.clone());
+    logger_on_error(handler);
+    break_file();
+    log_info!("lost");
+    log_info!("after");
+    let text = std::fs::read_to_string(&backup).unwrap();
+    let _ = std::fs::remove_file(&backup);
+    let messages: Vec<_> = text
+        .lines()
+        .map(|l| l.split_once("): ").unwrap().1)
+        .collect();
+    assert_eq!(messages, ["switched", "after"]);
+    assert_eq!(CALLS.load(Relaxed), 1);
+}
+
+#[test]
+fn handler_is_not_called_inside_itself() {
+    fn handler(error: &LoggerError) {
+        count(error);
+        if CALLS.load(Relaxed) >= 20 {
+            return; // would otherwise overflow the stack
+        }
+        // A backup file that fails as well.
+        logger_init(temp("broken-backup"), false).unwrap();
+        break_file();
+        log_warn!("lost too");
+    }
+    let test = Test::start("recursion");
+    logger_on_error(handler);
+    break_file();
+    log_info!("lost");
+    let _ = temp("broken-backup");
+    assert_eq!(CALLS.load(Relaxed), 1);
+    assert_eq!(
+        lost_lines(),
+        2,
+        "the inner failure is still reported by flush"
+    );
+
+    // Later failures reach the handler as usual.
+    logger_on_error(count);
+    logger_init(&test.path, false).unwrap();
+    break_file();
+    log_info!("lost");
+    assert_eq!(CALLS.load(Relaxed), 2);
+}
+
+#[test]
+fn panicking_handler_leaves_the_logger_usable() {
+    fn handler(_: &LoggerError) {
+        panic!("expected by this test");
+    }
+    let test = Test::start("panic");
+    logger_on_error(handler);
+    break_file();
+    assert!(std::panic::catch_unwind(|| log_info!("lost")).is_err());
+    logger_on_error(count);
+    logger_init(&test.path, false).unwrap();
+    log_info!("alive");
+    assert!(test.text().ends_with("alive\n"));
+    break_file();
+    log_info!("lost");
+    assert_eq!(CALLS.load(Relaxed), 1);
+}
+
+#[test]
+fn threads_lose_nothing_uncounted() {
+    let test = Test::start("threads");
+    break_file();
+    let log = || {
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| (0..500).for_each(|i| log_info!("{i}")));
+            }
+        })
+    };
+    log();
+    assert_eq!(CALLS.load(Relaxed), 1);
+    assert_eq!(lost_lines(), 4000);
+    logger_init(&test.path, false).unwrap();
+    log();
+    logger_flush().unwrap();
+    assert_eq!(test.text().lines().count(), 4000);
+}
+
+#[test]
+fn failed_init_keeps_everything() {
+    let test = Test::start("keep");
+    let bad = test.path.join("not-a-dir").join("x.log");
+    logger_set_level(Level::Debug);
+    logger_auto_flush(false);
+    log_debug!("buffered");
+    assert!(matches!(
+        logger_init(&bad, true),
+        Err(LoggerError::Open { .. })
+    ));
+
+    assert!(!CONSOLE.load(Relaxed), "console setting");
+    assert!(!AUTO_FLUSH.load(Relaxed), "auto-flush setting");
+    assert_eq!(logger_get_level(), Level::Debug);
+    assert_eq!(test.text(), "", "still buffered");
+    log_debug!("next");
+    logger_flush().unwrap();
+    assert!(test.text().ends_with("next\n") && test.text().lines().count() == 2);
+
+    // Unreported errors and the handler are kept too.
+    break_file();
+    log_info!("lost");
+    assert_eq!(CALLS.load(Relaxed), 0, "buffered");
+    assert!(logger_init(&bad, true).is_err());
+    assert_eq!(lost_lines(), 1);
+    assert_eq!(CALLS.load(Relaxed), 1);
+    logger_set_level(Level::Info);
+}

@@ -37,26 +37,58 @@ fn main() -> std::io::Result<()> {
 | `logger_set_level(level)`, `logger_get_level()` | Minimum level: messages below it are not logged. Default: `Info`. |
 | `logger_is_enabled(level)` | Whether a level is currently logged. |
 | `logger_auto_flush(enabled)` | Write every line immediately (default), or buffer lines. |
-| `logger_flush()` | Write buffered lines to the file. |
+| `logger_flush()` | Write buffered lines to the file, and report failed writes. |
+| `logger_on_error(handler)` | Call `handler` when writing to the file starts to fail. |
 | `log!(level, ...)` | Log at a level chosen at run time. |
 | `log_trace!`, `log_debug!`, `log_info!`, `log_warn!`, `log_error!`, `log_fatal!` | Log at a fixed level. |
 
 The macros take the same arguments as `println!`, so variables can be printed with
-`{x}`, or with `{x:?}` for types that implement `Debug`, such as `Vec`. Arguments are not evaluated
-when the level is disabled.
+`{x}`, or with `{x:?}` for types that implement `Debug`, such as `Vec`. Arguments are
+not evaluated when the level is disabled.
+
+## Messages from other crates
+
+Many libraries log through the [`log`](https://crates.io/crates/log) crate. With the
+`log` feature, `logger_init` also sends their messages to your file, in the same
+format and with the same minimum level (`log` has no `Fatal`, so that level hides them):
+
+```sh
+cargo add rc-logger --features log
+```
+
+## Errors
+
+`logger_init` and `logger_flush` return a `LoggerError`:
+
+| | |
+|---|---|
+| `Open { path, source }` | The file could not be opened. A logger that was already running continues. |
+| `Write { lost_lines, source }` | Lines could not be written, for example because the disk is full. |
+| `LogCrateTaken` | Another logger is already installed for the `log` crate. |
+
+It converts into `std::io::Error`, so `?` works in functions that return
+`std::io::Result`. The log macros cannot return errors. To hear about a failed write
+at once, instead of at the next `logger_flush()`, set a handler:
+
+```rust,no_run
+rc_logger::logger_on_error(|error| eprintln!("logging failed: {error}"));
+```
+
+The handler may log or switch to another file with `logger_init`. The folder of the
+log file must exist.
+
+Coming from 0.2? See the [changelog](https://github.com/RC-586/rc-logger/blob/main/CHANGELOG.md).
 
 ## Good to know
 
-- Lightweight: no dependencies on Windows, and only `libc` on Linux and macOS.
+- Lightweight: no dependencies on Windows, and only `libc` on Linux and macOS. The
+  `log` feature adds the `log` crate.
 - The file is appended to. Console output goes to stderr.
 - Timestamps are in local time.
 - Messages logged before `logger_init` are dropped.
 - `log_fatal!` only logs; it does not exit the program.
-- A write that fails inside a log macro is ignored. `logger_init` and
-  `logger_flush` return errors, including those of earlier failed writes.
-- This is a standalone logger. It does not receive messages from libraries that
-  use the [`log`](https://crates.io/crates/log) or
-  [`tracing`](https://crates.io/crates/tracing) crates.
+- Logging never stops your program: errors are only reported, as described above.
+- Messages of the [`tracing`](https://crates.io/crates/tracing) crate are not received.
 
 ### Buffering
 
@@ -82,7 +114,7 @@ same fields (level, local time with microseconds, file, line, message) to a file
 
 | | Immediate, 1 thread | Immediate, 8 threads | Buffered, 1 thread | Buffered, 8 threads |
 |---|--:|--:|--:|--:|
-| **rc-logger 0.2.0** | **2508** | **1060** | **105** | **109** |
+| **rc-logger 0.3.0** | **2508** | **1060** | **105** | **109** |
 | spdlog-rs 0.6.0 | 2897 | 3893 | 321 | 445 |
 | flexi_logger 0.32.1 | 2835 | 4723 | 331 | 205 |
 | simplelog 0.12.2 | 3098 | 4779 | 363 | 601 |

@@ -16,8 +16,15 @@
 //! Every line reaches the file immediately by default. For much higher
 //! throughput call `logger_auto_flush(false)`: lines are then written when the
 //! buffer is full, on [`logger_flush`], and when `main` ends.
+//!
+//! The optional `log` feature also receives the messages of the `log` crate.
 
+#[cfg(feature = "log")]
+mod bridge;
+mod error;
 mod sys;
+
+pub use error::LoggerError;
 
 use std::cell::Cell;
 use std::fmt;
@@ -32,14 +39,21 @@ use std::sync::atomic::{
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// How important a message is, from `Trace` (lowest) to `Fatal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Level {
+    /// Step by step details.
     Trace,
+    /// Details for developers.
     Debug,
+    /// Normal events.
     Info,
+    /// Something unexpected that the program can handle.
     Warn,
+    /// Something failed.
     Error,
+    /// The program cannot go on.
     Fatal,
 }
 
@@ -53,6 +67,7 @@ impl Level {
         Level::Fatal,
     ];
 
+    /// The name as it appears in the file, such as `"INFO"`.
     pub fn as_str(self) -> &'static str {
         match self {
             Level::Trace => "TRACE",
@@ -90,8 +105,12 @@ struct Output {
     file: Option<File>,
     /// Swapped with `Pending::lines`, so that both allocations are reused.
     batch: Vec<u8>,
-    /// The first write error since the last `logger_flush`.
+    /// The first write error since the last `logger_flush`, and all lines lost.
     error: Option<io::Error>,
+    lost_lines: u64,
+    /// Whether the last write failed.
+    failing: bool,
+    on_error: Option<fn(&LoggerError)>,
 }
 
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
@@ -107,6 +126,9 @@ static OUTPUT: Mutex<Output> = Mutex::new(Output {
     file: None,
     batch: Vec::new(),
     error: None,
+    lost_lines: 0,
+    failing: false,
+    on_error: None,
 });
 static PENDING: Mutex<Pending> = Mutex::new(Pending {
     lines: Vec::new(),
@@ -157,24 +179,74 @@ fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
 /// Starts logging to `file` (appending, created if missing) and, if `console`
 /// is true, to stderr. Calling it again switches to the new file. Messages
 /// logged before the first call are dropped.
-pub fn logger_init(file: impl AsRef<Path>, console: bool) -> io::Result<()> {
-    let file = OpenOptions::new().create(true).append(true).open(file)?;
+///
+/// With the `log` feature, the first call also connects the `log` crate.
+///
+/// # Errors
+///
+/// [`LoggerError::Open`] if the file cannot be opened; its folder must exist.
+/// [`LoggerError::LogCrateTaken`] if another logger already receives the messages of
+/// the `log` crate; `file` may have been created by then.
+///
+/// Either way nothing else changes: a logger that was already running continues.
+pub fn logger_init(file: impl AsRef<Path>, console: bool) -> Result<(), LoggerError> {
+    let path = file.as_ref();
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|source| LoggerError::Open {
+            path: path.to_owned(),
+            source,
+        })?;
     let stderr = CONSOLE.load(Relaxed).then(|| io::stderr().lock());
     let mut output = lock(&OUTPUT);
-    output.write_pending(stderr); // these still belong to the previous file
-    output.file = Some(file);
-    CONSOLE.store(console, Relaxed);
-    if !STARTED.swap(true, Release) {
-        sys::at_exit(flush_at_exit);
+    let first = !STARTED.load(Relaxed);
+    #[cfg(feature = "log")]
+    if first {
+        bridge::install()?;
     }
+    let failure = output.write_pending(stderr); // these belong to the previous file
+    output.file = Some(file);
+    output.failing = false;
+    CONSOLE.store(console, Relaxed);
+    STARTED.store(true, Release);
+    drop(output);
+
+    if first {
+        sys::at_exit(flush_at_exit);
+        #[cfg(feature = "log")]
+        bridge::set_level(logger_get_level());
+    }
+    report(failure);
     Ok(())
+}
+
+/// Calls `handler` when writing to the file starts to fail, for example because the
+/// disk is full. It is called again only after a write has succeeded or
+/// [`logger_init`] was called in between.
+///
+/// Log macros cannot return errors, so this is the way to hear about them at once.
+/// The handler runs on the thread whose write failed. It may log and call every
+/// function of this crate, for example [`logger_init`] to switch to another file. It
+/// is never called inside itself; [`logger_flush`] still reports such failures.
+///
+/// There is one handler; setting another one replaces it. Failed writes to the
+/// console are not reported.
+pub fn logger_on_error(handler: fn(&LoggerError)) {
+    lock(&OUTPUT).on_error = Some(handler);
 }
 
 /// Sets the minimum level: messages below it are not logged. The default is `Info`.
 pub fn logger_set_level(level: Level) {
     LEVEL.store(level as u8, Relaxed);
+    #[cfg(feature = "log")]
+    if STARTED.load(Acquire) {
+        bridge::set_level(level);
+    }
 }
 
+/// The current minimum level.
 pub fn logger_get_level() -> Level {
     Level::ALL[LEVEL.load(Relaxed) as usize]
 }
@@ -195,11 +267,19 @@ pub fn logger_auto_flush(enabled: bool) {
     }
 }
 
-/// Writes buffered lines to the file. Also reports the first error of any write
-/// since the last call; the lines of a failed write are lost.
-pub fn logger_flush() -> io::Result<()> {
+/// Writes buffered lines to the file.
+///
+/// # Errors
+///
+/// [`LoggerError::Write`] if this or any earlier write since the last call failed.
+pub fn logger_flush() -> Result<(), LoggerError> {
     write_up_to(u64::MAX);
-    lock(&OUTPUT).error.take().map_or(Ok(()), Err)
+    let mut output = lock(&OUTPUT);
+    let lost_lines = std::mem::take(&mut output.lost_lines);
+    match output.error.take() {
+        Some(source) => Err(LoggerError::Write { lost_lines, source }),
+        None => Ok(()),
+    }
 }
 
 extern "C" fn flush_at_exit() {
@@ -222,20 +302,57 @@ extern "C" fn flush_at_exit() {
 /// written it together with its own line.
 fn write_up_to(line: u64) {
     let stderr = CONSOLE.load(Relaxed).then(|| io::stderr().lock());
-    if let Some(mut output) = lock_unless(&OUTPUT, || WRITTEN.load(Acquire) >= line) {
-        output.write_pending(stderr);
+    let Some(mut output) = lock_unless(&OUTPUT, || WRITTEN.load(Acquire) >= line) else {
+        return;
+    };
+    let failure = output.write_pending(stderr);
+    drop(output);
+    report(failure);
+}
+
+/// A failed write and the handler to tell about it.
+type Failure = Option<(fn(&LoggerError), LoggerError)>;
+
+/// Must be called without holding a lock, because the handler may log.
+fn report(failure: Failure) {
+    thread_local!(static REPORTING: Cell<bool> = const { Cell::new(false) });
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REPORTING.set(false);
+        }
+    }
+
+    if let Some((handler, error)) = failure {
+        // A handler whose own logging fails must not be called inside itself.
+        if !REPORTING.replace(true) {
+            let _reset = Reset; // also if the handler panics
+            handler(&error);
+        }
     }
 }
 
 impl Output {
-    fn write_pending(&mut self, stderr: Option<io::StderrLock>) {
+    #[must_use]
+    fn write_pending(&mut self, stderr: Option<io::StderrLock>) -> Failure {
         let mut pending = lock(&PENDING);
         std::mem::swap(&mut pending.lines, &mut self.batch);
         let added = pending.added;
         drop(pending);
 
-        if let Some(Err(error)) = self.file.as_mut().map(|file| file.write_all(&self.batch)) {
-            self.error.get_or_insert(error);
+        let mut failure = None;
+        if let Some(file) = self.file.as_mut().filter(|_| !self.batch.is_empty()) {
+            let result = file.write_all(&self.batch);
+            let was_failing = std::mem::replace(&mut self.failing, result.is_err());
+            if let Err(source) = result {
+                let lost_lines = added - WRITTEN.load(Relaxed);
+                self.lost_lines += lost_lines;
+                if let Some(handler) = self.on_error.filter(|_| !was_failing) {
+                    let source = copy_error(&source);
+                    failure = Some((handler, LoggerError::Write { lost_lines, source }));
+                }
+                self.error.get_or_insert(source);
+            }
         }
         if let Some(mut stderr) = stderr {
             let _ = stderr.write_all(&self.batch);
@@ -243,6 +360,15 @@ impl Output {
         WRITTEN.store(added, Release);
         self.batch.clear();
         self.batch.shrink_to(2 * BUFFER); // do not keep the memory of a huge message
+        failure
+    }
+}
+
+/// `io::Error` is not `Clone`.
+fn copy_error(error: &io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(error.kind(), error.to_string()),
     }
 }
 
@@ -285,6 +411,14 @@ fn put_number(digits: &mut [u8], mut number: u32) {
 #[doc(hidden)]
 #[inline(never)]
 pub fn __log(level: Level, location: &'static str, message: fmt::Arguments) {
+    write_line(level, message, |line| {
+        line.extend_from_slice(location.as_bytes())
+    });
+}
+
+/// `add_location` adds `"] (file:line): "`.
+#[inline]
+fn write_line(level: Level, message: fmt::Arguments, add_location: impl FnOnce(&mut Vec<u8>)) {
     if !STARTED.load(Acquire) {
         return;
     }
@@ -298,7 +432,7 @@ pub fn __log(level: Level, location: &'static str, message: fmt::Arguments) {
     line.push(b' ');
     let stamp_at = line.len();
     line.extend_from_slice(STAMP);
-    line.extend_from_slice(location.as_bytes());
+    add_location(&mut line);
     match message.as_str() {
         Some(text) => line.extend_from_slice(text.as_bytes()),
         None => _ = line.write_fmt(message),
@@ -334,32 +468,37 @@ macro_rules! log {
     }};
 }
 
+/// Logs at [`Level::Trace`].
 #[macro_export]
 macro_rules! log_trace {
     ($($arg:tt)+) => { $crate::log!($crate::Level::Trace, $($arg)+) };
 }
 
+/// Logs at [`Level::Debug`].
 #[macro_export]
 macro_rules! log_debug {
     ($($arg:tt)+) => { $crate::log!($crate::Level::Debug, $($arg)+) };
 }
 
+/// Logs at [`Level::Info`].
 #[macro_export]
 macro_rules! log_info {
     ($($arg:tt)+) => { $crate::log!($crate::Level::Info, $($arg)+) };
 }
 
+/// Logs at [`Level::Warn`].
 #[macro_export]
 macro_rules! log_warn {
     ($($arg:tt)+) => { $crate::log!($crate::Level::Warn, $($arg)+) };
 }
 
+/// Logs at [`Level::Error`].
 #[macro_export]
 macro_rules! log_error {
     ($($arg:tt)+) => { $crate::log!($crate::Level::Error, $($arg)+) };
 }
 
-/// Only logs; it does not exit the program.
+/// Logs at [`Level::Fatal`]. Only logs; it does not exit the program.
 #[macro_export]
 macro_rules! log_fatal {
     ($($arg:tt)+) => { $crate::log!($crate::Level::Fatal, $($arg)+) };
@@ -369,3 +508,6 @@ macro_rules! log_fatal {
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
+
+#[cfg(test)]
+mod tests;

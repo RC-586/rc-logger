@@ -1,6 +1,6 @@
 [package]
 name = "rc-logger"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A simple, fast, thread-safe rust logger."
 readme = "README.md"
@@ -9,7 +9,17 @@ keywords = ["logger", "logging", "log", "file", "thread-safe"]
 categories = ["development-tools::debugging"]
 rust-version = "1.85"
 repository = "https://github.com/RC-586/rc-logger"
-include = ["/src", "/tests", "/examples", "/benches", "/README.md", "/LICENSE"]
+include = ["/src", "/tests", "/examples", "/benches", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+
+[features]
+# Also receive the messages of the `log` crate.
+log = ["dep:log"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+log = { version = "0.4", optional = true }
 
 # Local time; on Windows the logger calls the system directly.
 [target.'cfg(unix)'.dependencies]
@@ -25,3 +35,15 @@ harness = false
 [[test]]
 name = "process"
 harness = false # needs a real `main` to return from
+
+[[test]]
+name = "log_crate"
+required-features = ["log"]
+
+[[test]]
+name = "log_crate_taken"
+required-features = ["log"]
+
+[[example]]
+name = "log_crate"
+required-features = ["log"]
