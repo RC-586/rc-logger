@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.6
+
+### Added
+
+- `logger_init` creates missing folders, so `logs/app.log` just works.
+- Colors in the terminal: warnings are yellow, errors are red. Not in the file, not when
+  stderr goes to a file or pipe, and not if `NO_COLOR` is set.
+- `logger_set_console_level` and `logger_get_console_level`: show fewer messages on the
+  console than in the file.
+
+### Changed
+
+- With buffering, lines that don't go to the console are now buffered even if the console
+  is on.
+
 ## 0.3.5
 
 ### Fixed

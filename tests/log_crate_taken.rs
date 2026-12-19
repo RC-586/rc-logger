@@ -15,7 +15,7 @@ impl log::Log for Other {
 #[test]
 fn init_fails_and_changes_nothing() {
     let path = std::env::temp_dir().join(format!("rc-logger-{}-taken.log", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, "existing\n").unwrap();
 
     // If the file can't be opened, log should still be free.
     let error = logger_init(path.join("not-a-dir").join("x.log"), false).unwrap_err();
@@ -23,7 +23,6 @@ fn init_fails_and_changes_nothing() {
     log::set_logger(&Other).expect("still free");
     log::set_max_level(log::LevelFilter::Warn);
 
-    std::fs::write(&path, "existing\n").unwrap();
     for _ in 0..2 {
         let error = logger_init(&path, true).unwrap_err();
         assert!(matches!(error, LoggerError::LogCrateTaken), "{error}");

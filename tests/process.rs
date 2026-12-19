@@ -15,6 +15,12 @@ fn main() {
         let path = PathBuf::from(std::env::var(PATH).unwrap());
         return match case.as_str() {
             "return" => buffered_lines(&path),
+            "console" => {
+                logger_set_console_level(Level::Error);
+                logger_init(&path, true).unwrap();
+                logger_auto_flush(false);
+                (0..10).for_each(|i| log_info!("line {i}"));
+            }
             "panic" => {
                 buffered_lines(&path);
                 panic!("expected by this test");
@@ -32,6 +38,11 @@ fn main() {
     let (status, text) = run("panic");
     assert!(!status.success());
     assert_eq!(text.lines().count(), 10, "lines after main panicked");
+
+    // Also with the console on, if its level is higher.
+    let (status, text) = run("console");
+    assert!(status.success());
+    assert_eq!(text.lines().count(), 10, "lines not on the console");
 
     let (status, text) = run("unwind");
     assert!(status.success());

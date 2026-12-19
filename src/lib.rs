@@ -92,6 +92,8 @@ const PAUSE: u32 = 64;
 /// Lines waiting to be written. Keep this lock short.
 struct Pending {
     lines: Vec<u8>,
+    /// Same for the console. It can have fewer lines, and colors.
+    console: Vec<u8>,
     /// Total lines added so far.
     added: u64,
     /// Last timestamp. Date and time are only redone when `second` (unix time)
@@ -105,6 +107,7 @@ struct Output {
     file: Option<File>,
     /// Gets swapped with `Pending::lines` so neither has to be reallocated.
     batch: Vec<u8>,
+    console_batch: Vec<u8>,
     /// First error since the last `logger_flush`, and how many lines were lost.
     error: Option<io::Error>,
     lost_lines: u64,
@@ -118,6 +121,8 @@ struct Output {
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 static AUTO_FLUSH: AtomicBool = AtomicBool::new(true);
 static CONSOLE: AtomicBool = AtomicBool::new(false);
+static CONSOLE_LEVEL: AtomicU8 = AtomicU8::new(Level::Trace as u8);
+static COLORS: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Total lines written so far. Only change it while holding `OUTPUT`.
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -127,6 +132,7 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OUTPUT: Mutex<Output> = Mutex::new(Output {
     file: None,
     batch: Vec::new(),
+    console_batch: Vec::new(),
     error: None,
     lost_lines: 0,
     failing: false,
@@ -135,6 +141,7 @@ static OUTPUT: Mutex<Output> = Mutex::new(Output {
 });
 static PENDING: Mutex<Pending> = Mutex::new(Pending {
     lines: Vec::new(),
+    console: Vec::new(),
     added: 0,
     stamp: *STAMP,
     second: None,
@@ -180,14 +187,18 @@ fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
 
 /// Starts logging to `file`, and to stderr if `console` is true.
 ///
-/// The file is created if needed and always appended to. Call it again to switch to
-/// another file. Anything logged before the first call is dropped.
+/// The file and its folders are created if needed, and the file is always appended to.
+/// Call it again to switch to another file. Anything logged before the first call is
+/// dropped.
+///
+/// In a terminal, warnings are yellow and errors are red. Set the `NO_COLOR`
+/// environment variable to turn that off. The file never has colors.
 ///
 /// With the `log` feature, the first call also hooks up the `log` crate.
 ///
 /// # Errors
 ///
-/// [`LoggerError::Open`] if the file can't be opened. The folder has to exist already.
+/// [`LoggerError::Open`] if the file or its folder can't be created or opened.
 /// [`LoggerError::LogCrateTaken`] if the `log` crate already has another logger. The
 /// file may have been created at that point.
 ///
@@ -203,14 +214,10 @@ fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
 /// ```
 pub fn logger_init(file: impl AsRef<Path>, console: bool) -> Result<(), LoggerError> {
     let path = file.as_ref();
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|source| LoggerError::Open {
-            path: path.to_owned(),
-            source,
-        })?;
+    let file = open(path).map_err(|source| LoggerError::Open {
+        path: path.to_owned(),
+        source,
+    })?;
     let stderr = CONSOLE.load(Relaxed).then(|| io::stderr().lock());
     let mut output = lock(&OUTPUT);
     let first = !STARTED.load(Relaxed);
@@ -222,6 +229,7 @@ pub fn logger_init(file: impl AsRef<Path>, console: bool) -> Result<(), LoggerEr
     output.torn = ends_mid_line(&file, path);
     output.file = Some(file);
     output.failing = false;
+    COLORS.store(console && sys::stderr_has_colors(), Relaxed);
     CONSOLE.store(console, Relaxed);
     STARTED.store(true, Release);
     drop(output);
@@ -233,6 +241,18 @@ pub fn logger_init(file: impl AsRef<Path>, console: bool) -> Result<(), LoggerEr
     }
     report(failure);
     Ok(())
+}
+
+/// Opens a log file, and creates its folders if they're missing.
+fn open(path: &Path) -> io::Result<File> {
+    let open = || OpenOptions::new().create(true).append(true).open(path);
+    match (open(), path.parent()) {
+        (Err(error), Some(folder)) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(folder)?;
+            open()
+        }
+        (result, _) => result,
+    }
 }
 
 /// Calls `handler` when writing to the file fails, e.g. because the disk is full.
@@ -297,6 +317,29 @@ pub fn logger_get_level() -> Level {
     Level::ALL[LEVEL.load(Relaxed) as usize]
 }
 
+/// Sets the minimum level for the console only. Default is `Trace`, so the console shows
+/// everything that goes to the file.
+///
+/// It can only hide lines. Anything below [`logger_set_level`] isn't logged anywhere.
+///
+/// ```no_run
+/// # use rc_logger::*;
+/// logger_init("app.log", true)?;
+/// logger_set_console_level(Level::Warn);
+///
+/// log_info!("only in the file");
+/// log_warn!("in the file and on the console");
+/// # Ok::<(), LoggerError>(())
+/// ```
+pub fn logger_set_console_level(level: Level) {
+    CONSOLE_LEVEL.store(level as u8, Relaxed);
+}
+
+/// Returns the minimum level for the console.
+pub fn logger_get_console_level() -> Level {
+    Level::ALL[CONSOLE_LEVEL.load(Relaxed) as usize]
+}
+
 /// Would a message with this level be logged?
 ///
 /// The macros already check this. Use it to skip work you only do for logging:
@@ -315,7 +358,8 @@ pub fn logger_is_enabled(level: Level) -> bool {
 }
 
 /// `true` (default) writes every line before the log call returns, `false` buffers.
-/// `Error` and `Fatal` are never buffered, and nothing is while the console is on.
+/// `Error` and `Fatal` are never buffered, and neither are lines that also go to the
+/// console.
 ///
 /// The buffer is written at 64 KiB, on [`logger_flush`], and when `main` returns or
 /// panics. You lose it if the program is killed or aborts (so also with
@@ -358,15 +402,15 @@ pub fn logger_flush() -> Result<(), LoggerError> {
 }
 
 extern "C" fn flush_at_exit() {
-    // Nothing is buffered when the console is on.
-    if CONSOLE.load(Relaxed) {
-        return;
-    }
     // Don't block here. A thread could have been killed while holding a lock, and then
     // we'd hang on exit.
     for _ in 0..100 {
-        if OUTPUT.try_lock().is_ok() && PENDING.try_lock().is_ok() {
-            write_up_to(u64::MAX);
+        let output = OUTPUT.try_lock().ok();
+        if let Some(mut output) = output.filter(|_| PENDING.try_lock().is_ok()) {
+            // No stderr here, its lock could hang too. Console lines aren't buffered.
+            let failure = output.write_pending(None);
+            drop(output);
+            report(failure);
             return;
         }
         std::thread::sleep(Duration::from_millis(1));
@@ -412,6 +456,9 @@ impl Output {
     fn write_pending(&mut self, stderr: Option<io::StderrLock>) -> Failure {
         let mut pending = lock(&PENDING);
         std::mem::swap(&mut pending.lines, &mut self.batch);
+        if stderr.is_some() {
+            std::mem::swap(&mut pending.console, &mut self.console_batch);
+        }
         let added = pending.added;
         drop(pending);
 
@@ -430,11 +477,13 @@ impl Output {
             }
         }
         if let Some(mut stderr) = stderr {
-            let _ = stderr.write_all(&self.batch);
+            let _ = stderr.write_all(&self.console_batch);
         }
         WRITTEN.store(added, Release);
         self.batch.clear();
         self.batch.shrink_to(2 * BUFFER); // in case there was a huge message
+        self.console_batch.clear();
+        self.console_batch.shrink_to(2 * BUFFER);
         failure
     }
 }
@@ -490,12 +539,26 @@ fn copy_error(error: &io::Error) -> io::Error {
 }
 
 impl Pending {
-    /// Puts the current time into `line` at `stamp_at` and queues it.
-    fn add(&mut self, line: &mut [u8], stamp_at: usize) {
+    /// Puts the current time into `line` at `stamp_at` and queues it. Returns true if it
+    /// also goes to the console.
+    fn add(&mut self, level: Level, line: &mut [u8], stamp_at: usize) -> bool {
         self.update_stamp();
         line[stamp_at..][..STAMP.len()].copy_from_slice(&self.stamp);
         self.lines.extend_from_slice(line);
         self.added += 1;
+
+        let console = CONSOLE.load(Relaxed) && level as u8 >= CONSOLE_LEVEL.load(Relaxed);
+        if console {
+            match color(level) {
+                Some(color) if COLORS.load(Relaxed) => {
+                    self.console.extend_from_slice(color);
+                    self.console.extend_from_slice(&line[..line.len() - 1]);
+                    self.console.extend_from_slice(b"\x1b[0m\n");
+                }
+                _ => self.console.extend_from_slice(line),
+            }
+        }
+        console
     }
 
     fn update_stamp(&mut self) {
@@ -513,6 +576,16 @@ impl Pending {
             put_number(&mut self.stamp[17..19], second);
         }
         put_number(&mut self.stamp[20..26], since_epoch.subsec_micros());
+    }
+}
+
+/// Terminal code for yellow, red or bold red.
+fn color(level: Level) -> Option<&'static [u8]> {
+    match level {
+        Level::Warn => Some(b"\x1b[33m"),
+        Level::Error => Some(b"\x1b[31m"),
+        Level::Fatal => Some(b"\x1b[1;31m"),
+        _ => None,
     }
 }
 
@@ -556,7 +629,7 @@ fn write_line(level: Level, message: fmt::Arguments, add_location: impl FnOnce(&
     line.push(b'\n');
 
     let mut pending = lock(&PENDING);
-    pending.add(&mut line, stamp_at);
+    let console = pending.add(level, &mut line, stamp_at);
     let number = pending.added;
     let full = pending.lines.len() >= BUFFER;
     drop(pending);
@@ -564,7 +637,7 @@ fn write_line(level: Level, message: fmt::Arguments, add_location: impl FnOnce(&
     line.shrink_to(BUFFER); // don't keep a huge buffer around
     let _ = LINE.try_with(|cell| cell.set(line));
 
-    if full || level >= Level::Error || AUTO_FLUSH.load(Relaxed) || CONSOLE.load(Relaxed) {
+    if full || console || level >= Level::Error || AUTO_FLUSH.load(Relaxed) {
         write_up_to(number);
     }
 }

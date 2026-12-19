@@ -1,4 +1,6 @@
-//! OS calls for things std can't do: local time and atexit.
+//! OS calls for things std can't do: local time, atexit and terminal colors.
+
+use std::io::{self, IsTerminal};
 
 /// Runs `callback` when `main` returns or panics. On Unix also on
 /// `std::process::exit`, on Windows not.
@@ -12,6 +14,39 @@ pub fn at_exit(callback: extern "C" fn()) {
     // SAFETY: `callback` is a normal function, so it's valid until the program ends.
     // If atexit fails it just never gets called.
     unsafe { atexit(callback) };
+}
+
+/// Is stderr a terminal that should get colors? See <https://no-color.org>.
+pub fn stderr_has_colors() -> bool {
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let unwanted = set("NO_COLOR").is_some() || set("TERM").is_some_and(|term| term == "dumb");
+    !unwanted && io::stderr().is_terminal() && enable_colors()
+}
+
+#[cfg(unix)]
+fn enable_colors() -> bool {
+    true
+}
+
+/// Older Windows consoles print the color codes as text unless you turn them on.
+#[cfg(windows)]
+fn enable_colors() -> bool {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleMode(console: RawHandle, mode: *mut u32) -> i32;
+        fn SetConsoleMode(console: RawHandle, mode: u32) -> i32;
+    }
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 4;
+
+    let console = io::stderr().as_raw_handle();
+    let mut mode = 0;
+    // SAFETY: the handle belongs to stderr and `mode` is a valid pointer.
+    unsafe {
+        // Git Bash is a terminal but not a Windows console. Colors just work there.
+        GetConsoleMode(console, &mut mode) == 0
+            || SetConsoleMode(console, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+    }
 }
 
 /// Unix time to local `[year, month, day, hour, minute, second]`.

@@ -362,3 +362,22 @@ fn file_that_ends_in_the_middle_of_a_line() {
         );
     }
 }
+
+#[test]
+fn missing_folders_are_created() {
+    let (_turn, path) = start("folders");
+    let root = path.with_extension("dir");
+    let _ = fs::remove_dir_all(&root);
+    let file = root.join("a").join("b").join("app.log");
+    logger_init(&file, false).unwrap();
+    log_info!("hello");
+    assert!(read(&file).ends_with("hello\n"));
+    logger_init(&path, false).unwrap(); // closes the file, or Windows can't delete it
+    fs::remove_dir_all(&root).unwrap();
+
+    // An empty path is still an error.
+    assert!(matches!(
+        logger_init("", false),
+        Err(LoggerError::Open { .. })
+    ));
+}

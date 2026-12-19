@@ -307,3 +307,33 @@ fn every_line_is_written_or_counted_while_errors_come_and_go() {
     };
     assert_eq!(test.text().lines().count() as u64 + lost, 40_000);
 }
+
+#[test]
+fn colors_are_only_on_the_console() {
+    let test = Test::start("colors");
+    let mut pending = Pending {
+        lines: Vec::new(),
+        console: Vec::new(),
+        added: 0,
+        stamp: *STAMP,
+        second: None,
+    };
+    CONSOLE.store(true, Relaxed);
+    COLORS.store(true, Relaxed);
+    for level in Level::ALL {
+        let mut line = [&STAMP[..], b" text\n"].concat();
+        assert!(pending.add(level, &mut line, 0));
+    }
+    CONSOLE.store(false, Relaxed);
+    COLORS.store(false, Relaxed);
+
+    let console = String::from_utf8(pending.console).unwrap();
+    let colors: Vec<_> = console
+        .lines()
+        .map(|line| line.split_once('2').unwrap().0)
+        .collect();
+    assert_eq!(colors, ["", "", "", "\x1b[33m", "\x1b[31m", "\x1b[1;31m"]);
+    assert_eq!(console.matches(" text\x1b[0m\n").count(), 3);
+    assert!(!pending.lines.contains(&0x1b));
+    drop(test);
+}

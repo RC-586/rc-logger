@@ -35,6 +35,7 @@ fn main() -> std::io::Result<()> {
 |---|---|
 | `logger_init(file, console)` | Start logging to `file`. Call it again to switch files. |
 | `logger_set_level(level)`, `logger_get_level()` | Minimum level: messages below it are not logged. Default: `Info`. |
+| `logger_set_console_level(level)`, `logger_get_console_level()` | Minimum level for the console only. Default: `Trace`, the same as the file. |
 | `logger_is_enabled(level)` | Whether a level is currently logged. |
 | `logger_auto_flush(enabled)` | Write every line immediately (default), or buffer lines. |
 | `logger_flush()` | Write buffered lines to the file, and report failed writes. |
@@ -75,8 +76,7 @@ rc_logger::logger_on_error(|error| eprintln!("logging failed: {error}"));
 ```
 
 Logging continues by itself as soon as writing is possible again. Lines that were lost
-are not repeated. The handler may log or switch to another file with `logger_init`. The folder of the
-log file must exist.
+are not repeated. The handler may log or switch to another file with `logger_init`.
 
 Coming from 0.2? See the [changelog](https://github.com/RC-586/rc-logger/blob/main/CHANGELOG.md).
 
@@ -84,7 +84,9 @@ Coming from 0.2? See the [changelog](https://github.com/RC-586/rc-logger/blob/ma
 
 - Lightweight: no dependencies on Windows, and only `libc` on Linux and macOS. The
   `log` feature adds the `log` crate.
-- The file is appended to. Console output goes to stderr.
+- The file is appended to. Missing folders are created.
+- Console output goes to stderr. In a terminal, warnings are yellow and errors are red.
+  Set `NO_COLOR` to turn that off.
 - Timestamps are in local time.
 - Messages logged before `logger_init` are dropped.
 - `log_fatal!` only logs; it does not exit the program.
@@ -102,7 +104,7 @@ logger_auto_flush(false);
 
 Lines are then written when 64 KiB have collected, on `logger_flush()`, and when
 `main` returns or panics. `Error` and `Fatal` lines are always written immediately,
-and so is everything while console output is on.
+and so are lines that also go to the console.
 
 Call `logger_flush()` before `std::process::exit`, which on Windows ends the
 program without writing the buffer. Buffered lines are also lost if the program
@@ -115,7 +117,7 @@ same fields (level, local time with microseconds, file, line, message) to a file
 
 | | Immediate, 1 thread | Immediate, 8 threads | Buffered, 1 thread | Buffered, 8 threads |
 |---|--:|--:|--:|--:|
-| **rc-logger 0.3.5** | **2508** | **1060** | **105** | **109** |
+| **rc-logger 0.3.6** | **2508** | **1060** | **105** | **109** |
 | spdlog-rs 0.6.0 | 2897 | 3893 | 321 | 445 |
 | flexi_logger 0.32.1 | 2835 | 4723 | 331 | 205 |
 | simplelog 0.12.2 | 3098 | 4779 | 363 | 601 |

@@ -15,10 +15,11 @@ use std::{error, fmt, io};
 /// ```
 /// use rc_logger::*;
 ///
-/// match logger_init("no/such/folder/app.log", false) {
+/// // "." is a folder, so it can't be a log file.
+/// match logger_init(".", false) {
 ///     Err(LoggerError::Open { path, source }) => {
-///         assert_eq!(path.to_str(), Some("no/such/folder/app.log"));
-///         assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+///         assert_eq!(path.to_str(), Some("."));
+///         println!("{source}");
 ///     }
 ///     other => panic!("{other:?}"),
 /// }
