@@ -1,12 +1,33 @@
 # rc-logger
 
-A simple, fast, thread-safe logger for Rust. It writes to a file and, if you
-want, to the console.
+[![crates.io](https://img.shields.io/crates/v/rc-logger)](https://crates.io/crates/rc-logger)
+[![docs.rs](https://img.shields.io/docsrs/rc-logger)](https://docs.rs/rc-logger)
+[![CI](https://github.com/RC-586/rc-logger/actions/workflows/ci.yml/badge.svg)](https://github.com/RC-586/rc-logger/actions/workflows/ci.yml)
+[![Rust 1.85+](https://img.shields.io/crates/msrv/rc-logger)](https://github.com/RC-586/rc-logger/blob/main/Cargo.toml)
+[![License: MIT](https://img.shields.io/crates/l/rc-logger)](https://github.com/RC-586/rc-logger/blob/main/LICENSE)
 
-```text
-[INFO 2026-12-19 18:43:47.357233] (src/main.rs:9): server started
-[WARN 2026-12-19 18:43:47.357246] (src/main.rs:10): disk at 91%
-```
+A small, fast, thread-safe logger for Rust, inspired by
+[c-logger](https://github.com/yksz/c-logger). It writes to a file and, if you want, to
+the console.
+
+## Highlights
+
+- **Zero dependencies on Windows**, only `libc` on Linux and macOS
+- **About 105 ns per line** with buffering, see the [benchmarks](#benchmarks)
+- **Survives a full disk:** tells you when writing fails and continues once it works again
+- **Works with the `log` crate** (optional feature), so messages from your libraries end
+  up in the same file
+
+## Contents
+
+- [Usage](#usage)
+- [API](#api)
+- [Messages from other crates](#messages-from-other-crates)
+- [Errors](#errors)
+- [Good to know](#good-to-know)
+  - [Buffering](#buffering)
+- [Benchmarks](#benchmarks)
+- [License](#license)
 
 ## Usage
 
@@ -27,6 +48,13 @@ fn main() -> std::io::Result<()> {
     log!(Level::Warn, "disk at {}%", 91);
     Ok(())
 }
+```
+
+This writes:
+
+```text
+[INFO 2026-12-19 18:43:47.357233] (src/main.rs:9): listening on port 8080, users: ["Ada", "Linus"]
+[WARN 2026-12-19 18:43:47.357246] (src/main.rs:10): disk at 91%
 ```
 
 ## API
