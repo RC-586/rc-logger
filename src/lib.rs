@@ -170,23 +170,13 @@ pub fn logger_init(file: impl AsRef<Path>, console: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Sets the lowest level that is logged. The default is `Info`.
+/// Sets the minimum level: messages below it are not logged. The default is `Info`.
 pub fn logger_set_level(level: Level) {
     LEVEL.store(level as u8, Relaxed);
 }
 
 pub fn logger_get_level() -> Level {
     Level::ALL[LEVEL.load(Relaxed) as usize]
-}
-
-/// The same setting as [`logger_set_level`], under a more explicit name.
-pub fn logger_set_minimum_level(level: Level) {
-    logger_set_level(level);
-}
-
-/// The same setting as [`logger_get_level`], under a more explicit name.
-pub fn logger_get_minimum_level() -> Level {
-    logger_get_level()
 }
 
 /// Whether messages of `level` pass the current level.

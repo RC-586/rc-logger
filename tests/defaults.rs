@@ -10,8 +10,8 @@ fn defaults_before_and_after_init() {
     assert_eq!(logger_get_level(), Level::Info);
     log_fatal!("dropped");
     logger_flush().unwrap();
-    logger_set_minimum_level(Level::Debug);
-    assert_eq!(logger_get_minimum_level(), Level::Debug);
+    logger_set_level(Level::Debug);
+    assert_eq!(logger_get_level(), Level::Debug);
     assert!(!logger_is_enabled(Level::Trace));
 
     logger_init(&path, false).unwrap();

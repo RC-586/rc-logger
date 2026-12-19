@@ -34,8 +34,7 @@ fn main() -> std::io::Result<()> {
 | | |
 |---|---|
 | `logger_init(file, console)` | Start logging to `file`. Call it again to switch files. |
-| `logger_set_level(level)`, `logger_get_level()` | Lowest level that is logged. Default: `Info`. |
-| `logger_set_minimum_level(level)`, `logger_get_minimum_level()` | The same setting, under a more explicit name. |
+| `logger_set_level(level)`, `logger_get_level()` | Minimum level: messages below it are not logged. Default: `Info`. |
 | `logger_is_enabled(level)` | Whether a level is currently logged. |
 | `logger_auto_flush(enabled)` | Write every line immediately (default), or buffer lines. |
 | `logger_flush()` | Write buffered lines to the file. |
@@ -83,7 +82,7 @@ same fields (level, local time with microseconds, file, line, message) to a file
 
 | | Immediate, 1 thread | Immediate, 8 threads | Buffered, 1 thread | Buffered, 8 threads |
 |---|--:|--:|--:|--:|
-| **rc-logger 0.1.0** | **2508** | **1060** | **105** | **109** |
+| **rc-logger 0.2.0** | **2508** | **1060** | **105** | **109** |
 | spdlog-rs 0.6.0 | 2897 | 3893 | 321 | 445 |
 | flexi_logger 0.32.1 | 2835 | 4723 | 331 | 205 |
 | simplelog 0.12.2 | 3098 | 4779 | 363 | 601 |
