@@ -74,7 +74,8 @@ at once, instead of at the next `logger_flush()`, set a handler:
 rc_logger::logger_on_error(|error| eprintln!("logging failed: {error}"));
 ```
 
-The handler may log or switch to another file with `logger_init`. The folder of the
+Logging continues by itself as soon as writing is possible again. Lines that were lost
+are not repeated. The handler may log or switch to another file with `logger_init`. The folder of the
 log file must exist.
 
 Coming from 0.2? See the [changelog](https://github.com/RC-586/rc-logger/blob/main/CHANGELOG.md).
@@ -114,7 +115,7 @@ same fields (level, local time with microseconds, file, line, message) to a file
 
 | | Immediate, 1 thread | Immediate, 8 threads | Buffered, 1 thread | Buffered, 8 threads |
 |---|--:|--:|--:|--:|
-| **rc-logger 0.3.0** | **2508** | **1060** | **105** | **109** |
+| **rc-logger 0.3.5** | **2508** | **1060** | **105** | **109** |
 | spdlog-rs 0.6.0 | 2897 | 3893 | 321 | 445 |
 | flexi_logger 0.32.1 | 2835 | 4723 | 331 | 205 |
 | simplelog 0.12.2 | 3098 | 4779 | 363 | 601 |

@@ -20,6 +20,7 @@ fn main() {
                 buffered_lines(&path);
                 panic!("expected by this test");
             }
+            "unwind" => log_while_unwinding(&path),
             "stderr" => log_while_holding_stderr(&path),
             _ => unreachable!(),
         };
@@ -32,6 +33,14 @@ fn main() {
     let (status, text) = run("panic");
     assert!(!status.success());
     assert_eq!(text.lines().count(), 10, "lines after main panicked");
+
+    let (status, text) = run("unwind");
+    assert!(status.success());
+    let messages: Vec<_> = text
+        .lines()
+        .map(|l| l.split_once("): ").unwrap().1)
+        .collect();
+    assert_eq!(messages, ["before", "hook", "dropped", "after"]);
 
     let (status, text) = run("stderr");
     assert!(status.success(), "deadlock");
@@ -59,6 +68,28 @@ fn buffered_lines(path: &Path) {
     logger_init(path, false).unwrap();
     logger_auto_flush(false);
     (0..10).for_each(|i| log_info!("line {i}"));
+}
+
+/// A thread panics: the hook logs, a destructor logs while unwinding, `main` goes on.
+/// Nothing calls `logger_flush`.
+fn log_while_unwinding(path: &Path) {
+    struct LogOnDrop;
+    impl Drop for LogOnDrop {
+        fn drop(&mut self) {
+            assert!(thread::panicking());
+            log_info!("dropped");
+        }
+    }
+    logger_init(path, false).unwrap();
+    logger_auto_flush(false);
+    std::panic::set_hook(Box::new(|_| log_info!("hook")));
+    let thread = thread::spawn(|| {
+        let _guard = LogOnDrop;
+        log_info!("before");
+        panic!("expected by this test");
+    });
+    assert!(thread.join().is_err());
+    log_info!("after");
 }
 
 /// One thread logs while it holds the stderr lock, others log normally.

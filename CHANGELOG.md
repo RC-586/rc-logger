@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.5
+
+### Fixed
+
+- When a write stopped in the middle of a line, for example on a full disk, the first
+  line after it was appended to the broken one. It now starts on its own line, also
+  after a restart or a crash.
+
+### Documentation
+
+- What happens when writing fails and recovers, step by step, in `logger_on_error`.
+- Examples for `LoggerError` and the functions.
+
+### Tests
+
+- Recovery from real write errors, full buffers, errors that come and go while threads
+  log, panics while lines are buffered, and a long-running soak test.
+- Windows, Linux and macOS, with Rust 1.85 and the current version, with and without
+  the `log` feature, on every push.
+
 ## 0.3.0
 
 ### Added

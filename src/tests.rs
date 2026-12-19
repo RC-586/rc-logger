@@ -240,3 +240,70 @@ fn failed_init_keeps_everything() {
     assert_eq!(CALLS.load(Relaxed), 1);
     logger_set_level(Level::Info);
 }
+
+#[test]
+fn full_buffer_is_written_without_a_flush() {
+    let test = Test::start("full");
+    logger_auto_flush(false);
+    let message = "x".repeat(100);
+    while test.text().is_empty() {
+        log_info!("{message}");
+    }
+    let text = test.text();
+    assert!(
+        (BUFFER..BUFFER + 1000).contains(&text.len()),
+        "{}",
+        text.len()
+    );
+    assert!(
+        text.lines().all(|line| line.ends_with(&message)),
+        "whole lines only"
+    );
+
+    log_info!("rest");
+    assert_eq!(test.text(), text, "buffered again");
+    log_info!("{}", "y".repeat(3 * BUFFER)); // larger than the whole buffer
+    logger_flush().unwrap();
+    assert!(test.text().contains(": rest\n") && test.text().ends_with("y\n"));
+    let kept = lock(&PENDING).lines.capacity() + lock(&OUTPUT).batch.capacity();
+    assert!(kept <= 8 * BUFFER, "keeps {kept} bytes");
+}
+
+#[test]
+fn full_buffer_that_cannot_be_written_stays_bounded() {
+    let _test = Test::start("full-failing");
+    logger_auto_flush(false);
+    break_file();
+    let message = "x".repeat(100);
+    (0..10_000).for_each(|_| log_info!("{message}")); // more than 1 MB
+    assert_eq!(CALLS.load(Relaxed), 1);
+    assert!(lock(&PENDING).lines.len() < BUFFER);
+    assert_eq!(lost_lines(), 10_000);
+}
+
+#[test]
+fn every_line_is_written_or_counted_while_errors_come_and_go() {
+    let test = Test::start("flaky");
+    let done = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                (0..5_000).for_each(|i| log_info!("{i}"));
+                done.fetch_add(1, Relaxed);
+            });
+        }
+        while done.load(Relaxed) < 8 {
+            break_file();
+            std::thread::yield_now();
+            let file = OpenOptions::new().append(true).open(&test.path).unwrap();
+            lock(&OUTPUT).file = Some(file);
+            logger_auto_flush(done.load(Relaxed) % 2 == 0);
+            std::thread::yield_now();
+        }
+    });
+    let lost = match logger_flush() {
+        Err(LoggerError::Write { lost_lines, .. }) => lost_lines,
+        _ => 0,
+    };
+    assert_eq!(test.text().lines().count() as u64 + lost, 40_000);
+}

@@ -343,3 +343,22 @@ fn flush_reports_write_errors_once() {
     log_info!("works again");
     assert!(read(&path).ends_with("works again\n"));
 }
+
+/// For example after a crash or a full disk.
+#[test]
+fn file_that_ends_in_the_middle_of_a_line() {
+    let (_turn, path) = start("unfinished");
+    for (before, after) in [("[INFO 20", "[INFO 20\n"), ("done\n", "done\n"), ("", "")] {
+        fs::write(&path, before).unwrap();
+        logger_init(&path, false).unwrap();
+        assert_eq!(read(&path), before, "init alone writes nothing");
+        log_info!("first");
+        log_info!("second");
+        let text = read(&path);
+        let new = text.strip_prefix(after).unwrap();
+        assert!(
+            new.starts_with("[INFO ") && new.lines().count() == 2,
+            "{text}"
+        );
+    }
+}

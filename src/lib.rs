@@ -30,7 +30,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::hint::spin_loop;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU64,
@@ -110,6 +110,8 @@ struct Output {
     lost_lines: u64,
     /// Whether the last write failed.
     failing: bool,
+    /// Whether the file ends in the middle of a line, after a partial write.
+    torn: bool,
     on_error: Option<fn(&LoggerError)>,
 }
 
@@ -128,6 +130,7 @@ static OUTPUT: Mutex<Output> = Mutex::new(Output {
     error: None,
     lost_lines: 0,
     failing: false,
+    torn: false,
     on_error: None,
 });
 static PENDING: Mutex<Pending> = Mutex::new(Pending {
@@ -189,6 +192,15 @@ fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
 /// the `log` crate; `file` may have been created by then.
 ///
 /// Either way nothing else changes: a logger that was already running continues.
+///
+/// # Examples
+///
+/// ```no_run
+/// # use rc_logger::*;
+/// if let Err(error) = logger_init("logs/app.log", true) {
+///     eprintln!("running without a log file: {error}");
+/// }
+/// ```
 pub fn logger_init(file: impl AsRef<Path>, console: bool) -> Result<(), LoggerError> {
     let path = file.as_ref();
     let file = OpenOptions::new()
@@ -207,6 +219,7 @@ pub fn logger_init(file: impl AsRef<Path>, console: bool) -> Result<(), LoggerEr
         bridge::install()?;
     }
     let failure = output.write_pending(stderr); // these belong to the previous file
+    output.torn = ends_mid_line(&file, path);
     output.file = Some(file);
     output.failing = false;
     CONSOLE.store(console, Relaxed);
@@ -223,21 +236,55 @@ pub fn logger_init(file: impl AsRef<Path>, console: bool) -> Result<(), LoggerEr
 }
 
 /// Calls `handler` when writing to the file starts to fail, for example because the
-/// disk is full. It is called again only after a write has succeeded or
-/// [`logger_init`] was called in between.
+/// disk is full. Log macros cannot return errors, so this is the way to hear about
+/// them at once.
 ///
-/// Log macros cannot return errors, so this is the way to hear about them at once.
+/// What happens when writing fails:
+///
+/// 1. The lines of that write are lost and `handler` is called.
+/// 2. While writing keeps failing, more lines are lost, but `handler` is not called
+///    again. [`logger_flush`] reports how many were lost in total.
+/// 3. Every write tries the file again, so logging continues by itself as soon as
+///    writing is possible. Lost lines are not repeated.
+/// 4. If writing fails again after that, `handler` is called again. The same goes for
+///    a failure after a successful [`logger_init`].
+///
+/// With buffering, a write only happens when the buffer is written, so `handler` is
+/// called then, and not by the log macro whose line is lost.
+///
 /// The handler runs on the thread whose write failed. It may log and call every
-/// function of this crate, for example [`logger_init`] to switch to another file. It
-/// is never called inside itself; [`logger_flush`] still reports such failures.
+/// function of this crate. It is never called inside itself. It should not panic: the
+/// panic would continue in the code that was logging.
 ///
 /// There is one handler; setting another one replaces it. Failed writes to the
 /// console are not reported.
+///
+/// # Examples
+///
+/// Switching to another file:
+///
+/// ```no_run
+/// # use rc_logger::*;
+/// logger_on_error(|error| {
+///     eprintln!("logging failed: {error}");
+///     if logger_init("backup.log", false).is_ok() {
+///         log_warn!("switched to this file: {error}");
+///     }
+/// });
+/// ```
 pub fn logger_on_error(handler: fn(&LoggerError)) {
     lock(&OUTPUT).on_error = Some(handler);
 }
 
 /// Sets the minimum level: messages below it are not logged. The default is `Info`.
+///
+/// ```
+/// # use rc_logger::*;
+/// logger_set_level(Level::Warn);
+/// assert_eq!(logger_get_level(), Level::Warn);
+/// assert!(logger_is_enabled(Level::Error));
+/// assert!(!logger_is_enabled(Level::Info));
+/// ```
 pub fn logger_set_level(level: Level) {
     LEVEL.store(level as u8, Relaxed);
     #[cfg(feature = "log")]
@@ -252,6 +299,18 @@ pub fn logger_get_level() -> Level {
 }
 
 /// Whether messages of `level` pass the current level.
+///
+/// The log macros check this themselves. It is useful to skip extra work that is only
+/// needed for a message:
+///
+/// ```
+/// # use rc_logger::*;
+/// # let orders = [1, 2, 3];
+/// if logger_is_enabled(Level::Debug) {
+///     let total: i32 = orders.iter().sum();
+///     log_debug!("total: {total}");
+/// }
+/// ```
 #[inline]
 pub fn logger_is_enabled(level: Level) -> bool {
     level as u8 >= LEVEL.load(Relaxed)
@@ -260,6 +319,11 @@ pub fn logger_is_enabled(level: Level) -> bool {
 /// Chooses whether every line is written before the log call returns (the
 /// default) or buffered. `Error` and `Fatal` lines are always written
 /// immediately, and so is everything while console output is on.
+///
+/// Buffered lines are written when 64 KiB have collected, on [`logger_flush`], and
+/// when `main` returns or panics. They are lost if the program is killed or aborts,
+/// which includes panics with `panic = "abort"`. On Windows, they are also lost on
+/// `std::process::exit`, so call [`logger_flush`] before it.
 pub fn logger_auto_flush(enabled: bool) {
     AUTO_FLUSH.store(enabled, Relaxed);
     if enabled {
@@ -272,6 +336,20 @@ pub fn logger_auto_flush(enabled: bool) {
 /// # Errors
 ///
 /// [`LoggerError::Write`] if this or any earlier write since the last call failed.
+/// Each failure is reported once, so the next call succeeds if no other write failed.
+///
+/// # Examples
+///
+/// ```no_run
+/// # use rc_logger::*;
+/// match logger_flush() {
+///     Ok(()) => {}
+///     Err(LoggerError::Write { lost_lines, source, .. }) => {
+///         eprintln!("lost up to {lost_lines} lines: {source}");
+///     }
+///     Err(error) => eprintln!("{error}"),
+/// }
+/// ```
 pub fn logger_flush() -> Result<(), LoggerError> {
     write_up_to(u64::MAX);
     let mut output = lock(&OUTPUT);
@@ -342,7 +420,7 @@ impl Output {
 
         let mut failure = None;
         if let Some(file) = self.file.as_mut().filter(|_| !self.batch.is_empty()) {
-            let result = file.write_all(&self.batch);
+            let result = write_lines(file, &self.batch, &mut self.torn);
             let was_failing = std::mem::replace(&mut self.failing, result.is_err());
             if let Err(source) = result {
                 let lost_lines = added - WRITTEN.load(Relaxed);
@@ -362,6 +440,48 @@ impl Output {
         self.batch.shrink_to(2 * BUFFER); // do not keep the memory of a huge message
         failure
     }
+}
+
+/// Whether an existing file stops in the middle of a line, for example after a crash
+/// or a full disk. If it cannot be read, assumes that it does not.
+fn ends_mid_line(file: &File, path: &Path) -> bool {
+    // Only look at regular files: reading from a pipe or a device could block.
+    if !file
+        .metadata()
+        .is_ok_and(|data| data.is_file() && data.len() > 0)
+    {
+        return false;
+    }
+    let last_byte = || -> io::Result<u8> {
+        let mut file = File::open(path)?; // `file` is only open for writing
+        file.seek(SeekFrom::End(-1))?;
+        let mut byte = [0];
+        file.read_exact(&mut byte)?;
+        Ok(byte[0])
+    };
+    last_byte().is_ok_and(|byte| byte != b'\n')
+}
+
+/// Like `write_all`, but if an earlier write stopped in the middle of a line, this
+/// ends that line first, so that it does not spoil the next one.
+fn write_lines(file: &mut File, lines: &[u8], torn: &mut bool) -> io::Result<()> {
+    if *torn {
+        file.write_all(b"\n")?;
+        *torn = false;
+    }
+    let mut rest = lines;
+    while !rest.is_empty() {
+        match file.write(rest) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => {
+                *torn = rest[written - 1] != b'\n';
+                rest = &rest[written..];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// `io::Error` is not `Clone`.
@@ -453,7 +573,15 @@ fn write_line(level: Level, message: fmt::Arguments, add_location: impl FnOnce(&
     }
 }
 
-/// `log!(Level::Info, "x = {}", x)`. Arguments are only evaluated if the level is enabled.
+/// Logs at a level chosen at run time. Arguments are only evaluated if the level is
+/// enabled.
+///
+/// ```
+/// # use rc_logger::*;
+/// # let attempts = 3;
+/// let level = if attempts > 2 { Level::Warn } else { Level::Info };
+/// log!(level, "connected after {attempts} attempts");
+/// ```
 #[macro_export]
 macro_rules! log {
     ($level:expr, $($arg:tt)+) => {{

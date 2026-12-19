@@ -1,6 +1,6 @@
 [package]
 name = "rc-logger"
-version = "0.3.0"
+version = "0.3.5"
 edition = "2024"
 description = "A simple, fast, thread-safe rust logger."
 readme = "README.md"
@@ -35,6 +35,10 @@ harness = false
 [[test]]
 name = "process"
 harness = false # needs a real `main` to return from
+
+[[test]]
+name = "recovery"
+harness = false # see the file
 
 [[test]]
 name = "log_crate"

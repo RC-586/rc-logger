@@ -3,8 +3,36 @@ use std::{error, fmt, io};
 
 /// What can go wrong while logging.
 ///
-/// Converts into [`io::Error`], so `?` also works in functions that return
-/// `io::Result`.
+/// Returned by [`logger_init`](crate::logger_init) and
+/// [`logger_flush`](crate::logger_flush), and passed to the handler of
+/// [`logger_on_error`](crate::logger_on_error). The message includes the cause, which
+/// is also available from [`source`](std::error::Error::source).
+///
+/// More kinds may be added, so a `match` needs a `_` arm.
+///
+/// # Examples
+///
+/// ```
+/// use rc_logger::*;
+///
+/// match logger_init("no/such/folder/app.log", false) {
+///     Err(LoggerError::Open { path, source }) => {
+///         assert_eq!(path.to_str(), Some("no/such/folder/app.log"));
+///         assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+///     }
+///     other => panic!("{other:?}"),
+/// }
+/// ```
+///
+/// It converts into [`io::Error`], so `?` also works in functions that return
+/// `io::Result`:
+///
+/// ```no_run
+/// fn main() -> std::io::Result<()> {
+///     rc_logger::logger_init("app.log", false)?;
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LoggerError {

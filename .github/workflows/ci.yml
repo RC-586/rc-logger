@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}, Rust ${{ matrix.rust }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        rust: ["1.85", stable] # 1.85 is the rust-version in Cargo.toml
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy
+      - name: Test
+        run: cargo test
+      - name: Test with the log feature
+        run: cargo test --features log
+      - name: Soak test
+        run: cargo test --release --test soak -- --ignored --nocapture
+        env:
+          RC_LOGGER_SOAK_SECONDS: 20
+      - name: Clippy
+        if: matrix.rust == 'stable'
+        run: cargo clippy --all-targets --features log -- -D warnings
