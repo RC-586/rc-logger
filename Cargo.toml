@@ -1,6 +1,6 @@
 [package]
 name = "rc-logger"
-version = "0.3.6"
+version = "0.3.7"
 edition = "2024"
 description = "A simple, fast, thread-safe rust logger."
 readme = "README.md"

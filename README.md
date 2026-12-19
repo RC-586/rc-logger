@@ -22,6 +22,7 @@ the console.
 
 - [Usage](#usage)
 - [API](#api)
+- [Log rotation](#log-rotation)
 - [Messages from other crates](#messages-from-other-crates)
 - [Errors](#errors)
 - [Good to know](#good-to-know)
@@ -66,6 +67,7 @@ This writes:
 | `logger_set_console_level(level)`, `logger_get_console_level()` | Minimum level for the console only. Default: `Trace`, the same as the file. |
 | `logger_is_enabled(level)` | Whether a level is currently logged. |
 | `logger_auto_flush(enabled)` | Write every line immediately (default), or buffer lines. |
+| `logger_set_rotation(max_size, keep)` | Start a new file when it gets too big. Off by default. |
 | `logger_flush()` | Write buffered lines to the file, and report failed writes. |
 | `logger_on_error(handler)` | Call `handler` when writing to the file starts to fail. |
 | `log!(level, ...)` | Log at a level chosen at run time. |
@@ -74,6 +76,27 @@ This writes:
 The macros take the same arguments as `println!`, so variables can be printed with
 `{x}`, or with `{x:?}` for types that implement `Debug`, such as `Vec`. Arguments are
 not evaluated when the level is disabled.
+
+## Log rotation
+
+Without it, the log file grows forever. This starts a new file every 10 MB and keeps the
+last 5 old ones:
+
+```rust,no_run
+rc_logger::logger_set_rotation(10 * 1024 * 1024, 5);
+```
+
+```text
+app.log      the current file
+app.log.1    the newest old one
+...
+app.log.5    the oldest, deleted next
+```
+
+Files don't get bigger than the limit, unless a single write is (up to about 64 KiB with
+buffering, or one huge message). If a file can't be renamed, logging continues in the same
+file and you get a `LoggerError::Rotate`. Don't use it when several programs write to the
+same log file.
 
 ## Messages from other crates
 
@@ -93,6 +116,7 @@ cargo add rc-logger --features log
 |---|---|
 | `Open { path, source }` | The file could not be opened. A logger that was already running continues. |
 | `Write { lost_lines, source }` | Lines could not be written, for example because the disk is full. |
+| `Rotate { path, source }` | The file could not be rotated. No lines are lost, it just keeps growing. |
 | `LogCrateTaken` | Another logger is already installed for the `log` crate. |
 
 It converts into `std::io::Error`, so `?` works in functions that return
@@ -145,7 +169,7 @@ same fields (level, local time with microseconds, file, line, message) to a file
 
 | | Immediate, 1 thread | Immediate, 8 threads | Buffered, 1 thread | Buffered, 8 threads |
 |---|--:|--:|--:|--:|
-| **rc-logger 0.3.6** | **2508** | **1060** | **105** | **109** |
+| **rc-logger 0.3.7** | **2508** | **1060** | **105** | **109** |
 | spdlog-rs 0.6.0 | 2897 | 3893 | 321 | 445 |
 | flexi_logger 0.32.1 | 2835 | 4723 | 331 | 205 |
 | simplelog 0.12.2 | 3098 | 4779 | 363 | 601 |

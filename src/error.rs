@@ -51,6 +51,14 @@ pub enum LoggerError {
         /// Error from the OS. The first one, if there were more.
         source: io::Error,
     },
+    /// Couldn't rotate the log file. Logging continues in the same file, so nothing is
+    /// lost, but the file gets bigger than the limit.
+    Rotate {
+        /// The log file.
+        path: PathBuf,
+        /// Error from the OS.
+        source: io::Error,
+    },
     /// The `log` crate already has another logger. Only with the `log` feature.
     LogCrateTaken,
 }
@@ -67,6 +75,13 @@ impl fmt::Display for LoggerError {
                     "could not write to the log file, lost up to {lost_lines} line(s): {source}"
                 )
             }
+            Self::Rotate { path, source } => {
+                write!(
+                    f,
+                    "could not rotate log file '{}': {source}",
+                    path.display()
+                )
+            }
             Self::LogCrateTaken => {
                 f.write_str("another logger is already installed for the `log` crate")
             }
@@ -77,7 +92,9 @@ impl fmt::Display for LoggerError {
 impl error::Error for LoggerError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::Open { source, .. } | Self::Write { source, .. } => Some(source),
+            Self::Open { source, .. }
+            | Self::Write { source, .. }
+            | Self::Rotate { source, .. } => Some(source),
             Self::LogCrateTaken => None,
         }
     }
@@ -86,7 +103,9 @@ impl error::Error for LoggerError {
 impl From<LoggerError> for io::Error {
     fn from(error: LoggerError) -> Self {
         let kind = match &error {
-            LoggerError::Open { source, .. } | LoggerError::Write { source, .. } => source.kind(),
+            LoggerError::Open { source, .. }
+            | LoggerError::Write { source, .. }
+            | LoggerError::Rotate { source, .. } => source.kind(),
             LoggerError::LogCrateTaken => io::ErrorKind::AlreadyExists,
         };
         io::Error::new(kind, error)

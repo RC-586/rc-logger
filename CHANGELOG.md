@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.7
+
+### Added
+
+- `logger_set_rotation(max_size, keep)`: starts a new file when the log gets too big and
+  keeps a number of old ones. Off by default.
+- `LoggerError::Rotate`, for when that fails. Logging continues in the same file, so no
+  lines are lost.
+
 ## 0.3.6
 
 ### Added

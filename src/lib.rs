@@ -22,9 +22,11 @@
 #[cfg(feature = "log")]
 mod bridge;
 mod error;
+mod rotation;
 mod sys;
 
 pub use error::LoggerError;
+pub use rotation::logger_set_rotation;
 
 use std::cell::Cell;
 use std::fmt;
@@ -105,6 +107,7 @@ struct Pending {
 /// The log file. Locked while writing, other threads can still add to `PENDING`.
 struct Output {
     file: Option<File>,
+    rotation: rotation::Rotation,
     /// Gets swapped with `Pending::lines` so neither has to be reallocated.
     batch: Vec<u8>,
     console_batch: Vec<u8>,
@@ -131,6 +134,7 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 // because the caller might already be holding it.
 static OUTPUT: Mutex<Output> = Mutex::new(Output {
     file: None,
+    rotation: rotation::Rotation::OFF,
     batch: Vec::new(),
     console_batch: Vec::new(),
     error: None,
@@ -227,6 +231,7 @@ pub fn logger_init(file: impl AsRef<Path>, console: bool) -> Result<(), LoggerEr
     }
     let failure = output.write_pending(stderr); // still for the old file
     output.torn = ends_mid_line(&file, path);
+    output.rotation.set_file(&file, path);
     output.file = Some(file);
     output.failing = false;
     COLORS.store(console && sys::stderr_has_colors(), Relaxed);
@@ -277,6 +282,9 @@ fn open(path: &Path) -> io::Result<File> {
 ///
 /// Only one handler can be set, a new one replaces the old one. Console errors are
 /// ignored.
+///
+/// It's also called with [`LoggerError::Rotate`] when [`logger_set_rotation`] can't rotate
+/// the file. No lines are lost then.
 ///
 /// # Examples
 ///
@@ -377,7 +385,8 @@ pub fn logger_auto_flush(enabled: bool) {
 /// # Errors
 ///
 /// [`LoggerError::Write`] if this write failed, or any other one since the last call.
-/// You get each failure only once.
+/// [`LoggerError::Rotate`] if the file couldn't be rotated. You get each failure only
+/// once.
 ///
 /// # Examples
 ///
@@ -397,7 +406,7 @@ pub fn logger_flush() -> Result<(), LoggerError> {
     let lost_lines = std::mem::take(&mut output.lost_lines);
     match output.error.take() {
         Some(source) => Err(LoggerError::Write { lost_lines, source }),
-        None => Ok(()),
+        None => output.rotation.take_error(),
     }
 }
 
@@ -464,7 +473,18 @@ impl Output {
 
         let mut failure = None;
         if let Some(file) = self.file.as_mut().filter(|_| !self.batch.is_empty()) {
+            match self.rotation.before_write(self.batch.len() as u64) {
+                Ok(None) => {}
+                Ok(Some(new_file)) => {
+                    *file = new_file;
+                    self.torn = false;
+                }
+                // Keep using the old file, a big file is better than lost lines.
+                Err(error) => failure = self.on_error.zip(error),
+            }
             let result = write_lines(file, &self.batch, &mut self.torn);
+            self.rotation
+                .after_write(file, self.batch.len() as u64, result.is_ok());
             let was_failing = std::mem::replace(&mut self.failing, result.is_err());
             if let Err(source) = result {
                 let lost_lines = added - WRITTEN.load(Relaxed);
