@@ -1,16 +1,16 @@
-//! Receives the messages of the `log` crate.
+//! Support for the `log` crate.
 
 use crate::{Level, LoggerError};
 use std::io::Write;
 
 struct Bridge;
 
-/// Makes rc-logger the logger of the `log` crate.
+/// Registers us as the logger for the `log` crate.
 pub fn install() -> Result<(), LoggerError> {
     log::set_logger(&Bridge).map_err(|_| LoggerError::LogCrateTaken)
 }
 
-/// Lets the `log` macros skip disabled messages early.
+/// Tells `log` our level, so its macros can skip messages early.
 pub fn set_level(level: Level) {
     log::set_max_level(match level {
         Level::Trace => log::LevelFilter::Trace,
@@ -18,7 +18,7 @@ pub fn set_level(level: Level) {
         Level::Info => log::LevelFilter::Info,
         Level::Warn => log::LevelFilter::Warn,
         Level::Error => log::LevelFilter::Error,
-        Level::Fatal => log::LevelFilter::Off, // `log` has no such level
+        Level::Fatal => log::LevelFilter::Off, // log doesn't have Fatal
     });
 }
 

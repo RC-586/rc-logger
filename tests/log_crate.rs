@@ -1,4 +1,4 @@
-//! One test, because `log` and rc-logger are both global.
+//! Only one test, since both `log` and rc-logger are global.
 
 use rc_logger::*;
 
@@ -18,7 +18,7 @@ fn log_crate_messages_arrive() {
     let _ = std::fs::remove_file(&path);
     let read = || std::fs::read_to_string(&path).unwrap();
 
-    logger_set_level(Level::Debug); // before init, so that init has to pass it on
+    logger_set_level(Level::Debug); // init has to pass this on to log
     log::error!("dropped, not started yet");
     logger_init(&path, false).unwrap();
     let line = line!() + 1;
@@ -39,7 +39,7 @@ fn log_crate_messages_arrive() {
     log::error!("filtered out");
     assert_eq!(read().lines().count(), 3);
 
-    // Without a file and line, the target says where the message comes from.
+    // No file and line, so it should use the target.
     logger_set_level(Level::Trace);
     let record = log::Record::builder()
         .level(log::Level::Trace)
@@ -49,7 +49,7 @@ fn log_crate_messages_arrive() {
     log::logger().log(&record);
     assert!(read().ends_with("] (some_library): no location\n"));
 
-    // Both kinds of macros share the buffer, so they stay in order.
+    // Mixing both macros keeps the order.
     logger_auto_flush(false);
     log::info!("first");
     log_info!("second");
@@ -58,13 +58,13 @@ fn log_crate_messages_arrive() {
     assert!(read().ends_with("second\n"));
     assert_eq!(read().lines().count(), 6);
 
-    // Nobody can take over, and a failed init keeps the connection.
+    // No other logger can take over, and a failed init changes nothing.
     assert!(log::set_logger(&Other).is_err());
     assert!(logger_init(path.join("not-a-dir").join("x.log"), false).is_err());
     log::error!("still connected");
     assert!(read().ends_with("still connected\n"));
 
-    // Initializing again works, with the `log` crate already ours.
+    // A second init is fine, log is already ours.
     let second = path.with_extension("second");
     logger_init(&second, false).unwrap();
     log::error!("in the second file");

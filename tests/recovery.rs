@@ -1,7 +1,7 @@
-//! Real write errors from the operating system that go away again.
+//! Real write errors from the OS, and recovering from them.
 //!
-//! Has its own `main`, because the limit used on Unix applies to the whole process and
-//! would also hit the output of the usual test runner.
+//! No test harness here. The file size limit on Unix is for the whole process, so it
+//! would break the harness output too.
 
 use rc_logger::*;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ fn main() {
     println!("recovery tests ok");
 }
 
-/// While this exists, the log file cannot grow by more than `room` bytes.
+/// The file can only grow by `room` bytes until this is dropped.
 #[cfg(unix)]
 struct Block(libc::rlimit);
 
@@ -24,9 +24,9 @@ struct Block(libc::rlimit);
 impl Block {
     fn new(path: &Path, room: u64) -> Self {
         let size = std::fs::metadata(path).unwrap().len() + room;
-        // SAFETY: plain calls with valid pointers.
+        // SAFETY: the pointers are valid.
         unsafe {
-            libc::signal(libc::SIGXFSZ, libc::SIG_IGN); // get an error instead
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN); // so we get an error and not a signal
             let mut old: libc::rlimit = std::mem::zeroed();
             assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut old), 0);
             let mut new = old;
@@ -40,12 +40,12 @@ impl Block {
 #[cfg(unix)]
 impl Drop for Block {
     fn drop(&mut self) {
-        // SAFETY: a plain call with a valid pointer.
+        // SAFETY: the pointer is valid.
         unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &self.0) };
     }
 }
 
-/// While this exists, writing to the file fails because another handle locked it.
+/// Locks the file from another handle, so writes fail until this is dropped.
 #[cfg(windows)]
 struct Block(#[allow(dead_code)] std::fs::File);
 
@@ -53,13 +53,13 @@ struct Block(#[allow(dead_code)] std::fs::File);
 impl Block {
     fn new(path: &Path, _room: u64) -> Self {
         use std::os::windows::io::{AsRawHandle, RawHandle};
-        // `File::lock` needs a newer Rust than this crate.
+        // File::lock would do it, but needs a newer Rust than we support.
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn LockFile(file: RawHandle, low: u32, high: u32, len: u32, len_high: u32) -> i32;
         }
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-        // SAFETY: the handle is open. Closing it releases the lock.
+        // SAFETY: the handle is open. Closing it also unlocks.
         let locked = unsafe { LockFile(file.as_raw_handle(), 0, 0, u32::MAX, u32::MAX) };
         assert_ne!(locked, 0);
         Block(file)
@@ -84,18 +84,18 @@ fn messages(path: &Path) -> Vec<String> {
     text.lines().map(message).collect()
 }
 
-/// The logger recovers on its own, in the same file, without `logger_init`.
+/// It should recover by itself in the same file, without another `logger_init`.
 fn callback_fires_again_after_recovery() {
     let path = start("recovery");
     log_info!("before");
     for round in 1..=3 {
         let block = Block::new(&path, 0);
-        log_info!("lost"); // the write fails and the callback is invoked
+        log_info!("lost"); // fails, calls the callback
         assert_eq!(CALLS.load(Relaxed), round);
-        log_info!("lost"); // still failing, so no second call
+        log_info!("lost"); // still broken, no second call
         assert_eq!(CALLS.load(Relaxed), round);
 
-        drop(block); // writing is possible again
+        drop(block); // works again
         log_info!("round {round}");
         assert_eq!(CALLS.load(Relaxed), round);
         let error = logger_flush().unwrap_err();
@@ -109,13 +109,13 @@ fn callback_fires_again_after_recovery() {
     let _ = std::fs::remove_file(path);
 }
 
-/// A disk that fills up in the middle of a line must not spoil the next line.
+/// Disk gets full in the middle of a line. The next line should still be fine.
 #[cfg(unix)]
 fn line_after_a_partial_write_starts_on_its_own() {
     let path = start("partial");
     logger_auto_flush(false);
     (0..10).for_each(|i| log_info!("line {i}"));
-    let block = Block::new(&path, 100); // room for one line and a part of the second
+    let block = Block::new(&path, 100); // fits one and a half lines or so
     assert!(logger_flush().is_err());
     log_info!("lost");
     assert!(logger_flush().is_err());

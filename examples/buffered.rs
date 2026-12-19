@@ -1,4 +1,4 @@
-//! Highest throughput: lines are buffered, and written when `main` ends.
+//! Buffered logging, the fastest way. The rest is written when `main` ends.
 
 use rc_logger::*;
 use std::time::Instant;
@@ -13,7 +13,7 @@ fn main() -> std::io::Result<()> {
     }
     println!("logged 100000 lines in {:?}", start.elapsed());
 
-    // Only needed to see write errors, or before `std::process::exit`.
+    // Optional here. You need it to see write errors or before std::process::exit.
     logger_flush()?;
     Ok(())
 }

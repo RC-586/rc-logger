@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 use std::{error, fmt, io};
 
-/// What can go wrong while logging.
+/// Errors from the logger.
 ///
-/// Returned by [`logger_init`](crate::logger_init) and
-/// [`logger_flush`](crate::logger_flush), and passed to the handler of
-/// [`logger_on_error`](crate::logger_on_error). The message includes the cause, which
-/// is also available from [`source`](std::error::Error::source).
+/// You get these from [`logger_init`](crate::logger_init),
+/// [`logger_flush`](crate::logger_flush) and the
+/// [`logger_on_error`](crate::logger_on_error) handler. The message already has the
+/// cause in it, or use [`source`](std::error::Error::source) to get it.
 ///
-/// More kinds may be added, so a `match` needs a `_` arm.
+/// There may be more variants later, so add a `_` arm when you `match`.
 ///
 /// # Examples
 ///
@@ -24,8 +24,7 @@ use std::{error, fmt, io};
 /// }
 /// ```
 ///
-/// It converts into [`io::Error`], so `?` also works in functions that return
-/// `io::Result`:
+/// It converts to [`io::Error`], so `?` works in functions returning `io::Result`:
 ///
 /// ```no_run
 /// fn main() -> std::io::Result<()> {
@@ -36,23 +35,22 @@ use std::{error, fmt, io};
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LoggerError {
-    /// The log file could not be opened.
+    /// Couldn't open the log file.
     Open {
-        /// The file as it was given to `logger_init`.
+        /// The path you passed to `logger_init`.
         path: PathBuf,
-        /// The error of the operating system.
+        /// Error from the OS.
         source: io::Error,
     },
-    /// Writing to the log file failed.
+    /// Couldn't write to the log file.
     Write {
-        /// The most lines that can be missing from the file. Some of them may have
-        /// been written.
+        /// How many lines may be missing. It's an upper limit, some of them could
+        /// have been written.
         lost_lines: u64,
-        /// The error of the operating system; the first one if several writes failed.
+        /// Error from the OS. The first one, if there were more.
         source: io::Error,
     },
-    /// Another logger is already installed for the `log` crate. Only happens with
-    /// the `log` feature.
+    /// The `log` crate already has another logger. Only with the `log` feature.
     LogCrateTaken,
 }
 

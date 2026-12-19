@@ -1,4 +1,4 @@
-//! State before `logger_init`. One test, because it needs a fresh process.
+//! Defaults before `logger_init`. Only one test, it needs a fresh process.
 
 use rc_logger::*;
 
@@ -17,7 +17,7 @@ fn defaults_before_and_after_init() {
     logger_init(&path, false).unwrap();
     assert_eq!(logger_get_level(), Level::Debug, "init keeps the level");
     log_debug!("kept");
-    // Auto-flush is on by default, so the line is already in the file.
+    // No flush needed, auto-flush is on by default.
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.ends_with("): kept\n") && text.lines().count() == 1);
     let _ = std::fs::remove_file(&path);

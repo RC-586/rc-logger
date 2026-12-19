@@ -1,8 +1,8 @@
-//! Long run with changing files and settings. Not part of a normal `cargo test`:
+//! Logs for a long time while switching files and settings. Run it with:
 //!
 //!     cargo test --release --test soak -- --ignored --nocapture
 //!
-//! Runs for a minute, or for as many seconds as `RC_LOGGER_SOAK_SECONDS` says.
+//! Takes a minute. Set `RC_LOGGER_SOAK_SECONDS` to change that.
 
 use rc_logger::*;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -26,7 +26,7 @@ fn soak() {
     let stop = AtomicBool::new(false);
     let mut next = [0u64; THREADS];
     let mut files = 0;
-    // Every line must be there exactly once and in order, across all files.
+    // Each line has to be there once and in order, across all files.
     let check = |next: &mut [u64; THREADS], n: usize| {
         let text = std::fs::read_to_string(path(n)).unwrap();
         std::fs::remove_file(path(n)).unwrap();
@@ -56,7 +56,7 @@ fn soak() {
                 })
             })
             .collect();
-        // Also stops the workers if a check fails.
+        // Stops the workers, even if a check panics.
         struct Stop<'a>(&'a AtomicBool);
         impl Drop for Stop<'_> {
             fn drop(&mut self) {

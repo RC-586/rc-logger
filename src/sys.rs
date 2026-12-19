@@ -1,7 +1,7 @@
-//! What std does not offer: local time, and running code when the process ends.
+//! OS calls for things std can't do: local time and atexit.
 
-/// Runs `callback` when `main` returns or panics. `std::process::exit` also runs
-/// it on Unix, but not on Windows.
+/// Runs `callback` when `main` returns or panics. On Unix also on
+/// `std::process::exit`, on Windows not.
 pub fn at_exit(callback: extern "C" fn()) {
     #[cfg(unix)]
     use libc::atexit;
@@ -9,15 +9,15 @@ pub fn at_exit(callback: extern "C" fn()) {
     unsafe extern "C" {
         fn atexit(callback: extern "C" fn()) -> i32;
     }
-    // SAFETY: `callback` is a plain function, valid for the whole program. If
-    // registering fails, the callback just does not run.
+    // SAFETY: `callback` is a normal function, so it's valid until the program ends.
+    // If atexit fails it just never gets called.
     unsafe { atexit(callback) };
 }
 
-/// Year, month, day, hour, minute and second of `secs` since the Unix epoch.
+/// Unix time to local `[year, month, day, hour, minute, second]`.
 #[cfg(windows)]
 pub fn local_time(secs: u64) -> [u32; 6] {
-    /// Year, month, day of week, day, hour, minute, second, milliseconds.
+    /// SYSTEMTIME: year, month, weekday, day, hour, minute, second, ms.
     type SystemTime = [u16; 8];
 
     #[link(name = "kernel32")]
@@ -30,13 +30,13 @@ pub fn local_time(secs: u64) -> [u32; 6] {
         ) -> i32;
     }
 
-    // A FILETIME counts 100 ns steps since 1601, as a low and a high half.
+    // FILETIME is 100 ns ticks since 1601, split into low and high.
     let ticks = (secs + 11_644_473_600) * 10_000_000;
     let file_time = [ticks as u32, (ticks >> 32) as u32];
     let mut utc = SystemTime::default();
     let mut local = SystemTime::default();
-    // SAFETY: the pointers are valid for the call and the layouts match
-    // FILETIME and SYSTEMTIME. A null zone means the current time zone.
+    // SAFETY: all pointers are valid, and the types have the same layout as FILETIME
+    // and SYSTEMTIME. Null zone = current time zone.
     let converted = unsafe {
         FileTimeToSystemTime(&file_time, &mut utc);
         SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local)
@@ -45,11 +45,11 @@ pub fn local_time(secs: u64) -> [u32; 6] {
     [year, month, day, hour, minute, second].map(u32::from)
 }
 
-/// Year, month, day, hour, minute and second of `secs` since the Unix epoch.
+/// Unix time to local `[year, month, day, hour, minute, second]`.
 #[cfg(unix)]
 pub fn local_time(secs: u64) -> [u32; 6] {
-    let time = secs as _; // `time_t`, whose name is deprecated on musl
-    // SAFETY: all-zero is a valid `tm`, and both pointers are valid for the call.
+    let time = secs as _; // time_t, but libc deprecated that name on musl
+    // SAFETY: a zeroed `tm` is fine, and both pointers are valid.
     let tm = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&time, &mut tm);

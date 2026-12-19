@@ -1,4 +1,4 @@
-# Separate from rc-logger so that its users and tests never build these loggers.
+# Own crate, so nobody has to build all these loggers just to use rc-logger.
 [package]
 name = "compare"
 version = "0.0.0"

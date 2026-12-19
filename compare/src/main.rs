@@ -1,11 +1,10 @@
-//! Compares rc-logger with other loggers. Run from the project folder:
+//! Benchmark against other loggers. Run this in the project folder:
 //!
 //!     cargo run --release --manifest-path compare/Cargo.toml
 //!
-//! Every logger writes the same fields to a file: level, local time with
-//! microseconds, file, line and message. Loggers install themselves globally,
-//! so each measurement runs in its own process, and the rounds are interleaved
-//! so that background noise does not land on a single logger.
+//! All loggers write the same things to a file: level, local time with microseconds,
+//! file, line and message. Most loggers are global, so each run gets its own process.
+//! They take turns in every round, so one slow moment doesn't hit just one logger.
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, LineWriter, Write};
@@ -21,20 +20,20 @@ const TIME: &str = "%Y-%m-%d %H:%M:%S%.6f";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
-    /// Every line is handed to the operating system before the call returns.
+    /// The OS has the line before the call returns.
     Immediate,
-    /// Lines are collected in a buffer.
+    /// Lines go to a buffer first.
     Buffered,
 }
 
 struct Logger {
     name: &'static str,
-    /// env_logger, fern and log4rs flush after every line and cannot buffer.
+    /// env_logger, fern and log4rs always flush, so they can't.
     can_buffer: bool,
     setup: fn(&Path, Mode) -> Ready,
 }
 
-/// An installed logger.
+/// A logger that is set up and ready.
 struct Ready {
     log: fn(usize),
     flush: Box<dyn Fn()>,
@@ -83,7 +82,7 @@ const LOGGERS: &[Logger] = &[
     },
 ];
 
-/// For the loggers built on the `log` crate.
+/// For loggers that use the `log` crate.
 fn log_facade() -> Ready {
     Ready {
         log: |i| log::info!("request {i} done"),
@@ -161,7 +160,7 @@ fn simplelog(path: &Path, mode: Mode) -> Ready {
         .set_location_level(LevelFilter::Error);
     assert!(config.set_time_offset_to_local().is_ok());
     let file = File::create(path).unwrap();
-    // It writes each line in pieces, so a LineWriter is its fastest immediate setup.
+    // Writes a line in several pieces, so LineWriter is the fastest option here.
     match mode {
         Mode::Immediate => {
             WriteLogger::init(LevelFilter::Info, config.build(), LineWriter::new(file))
@@ -176,7 +175,7 @@ fn simplelog(path: &Path, mode: Mode) -> Ready {
     log_facade()
 }
 
-/// Lets tracing-subscriber and the final flush share one buffer.
+/// So we can flush the buffer that tracing-subscriber writes to.
 struct Shared(Arc<Mutex<BufWriter<File>>>);
 
 impl Write for Shared {
@@ -197,7 +196,7 @@ fn tracing(path: &Path, mode: Mode) -> Ready {
         .with_line_number(true);
     let file = File::create(path).unwrap();
     let flush: Box<dyn Fn()> = match mode {
-        // It writes whole lines, so a plain file is its fastest immediate setup.
+        // Writes whole lines, so a plain file is the fastest option here.
         Mode::Immediate => {
             format.with_writer(Mutex::new(file)).init();
             Box::new(|| ())
@@ -274,12 +273,12 @@ fn log4rs(path: &Path, _: Mode) -> Ready {
     log_facade()
 }
 
-/// Measures one case in this process, prints ns/line and the first logged line.
+/// Runs one case and prints ns/line and the first line of the log.
 fn child(index: usize, mode: Mode, threads: usize, lines: usize) {
     let path = log_path();
     let logger = (LOGGERS[index].setup)(&path, mode);
     let log = logger.log;
-    log(0); // opens, allocates and loads the time zone
+    log(0); // warm up: file, buffers, time zone
 
     let start = Instant::now();
     thread::scope(|s| {
@@ -290,7 +289,7 @@ fn child(index: usize, mode: Mode, threads: usize, lines: usize) {
     (logger.flush)();
     let elapsed = start.elapsed();
 
-    // A logger only gets a result if every line arrived with every field.
+    // Only counts if all lines are there and complete.
     let text = fs::read_to_string(&path).unwrap();
     let _ = fs::remove_file(&path);
     assert_eq!(text.lines().count(), lines + 1, "wrong number of lines");

@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{fmt, fs, thread};
 
-/// The logger is global, so tests take turns.
+/// The logger is global, so only one test at a time.
 static TURN: Mutex<()> = Mutex::new(());
 
-/// Deletes the test's files when it ends.
+/// Cleans up the files after a test.
 struct Turn {
     path: PathBuf,
     _lock: MutexGuard<'static, ()>,
@@ -109,11 +109,11 @@ fn buffering_and_flush() {
     assert_eq!(read(&path).lines().count(), 1);
 
     log_info!("two");
-    log_error!("three"); // errors are flushed right away
+    log_error!("three"); // errors skip the buffer
     assert_eq!(read(&path).lines().count(), 3);
 
     log_info!("four");
-    logger_auto_flush(true); // turning it on flushes what was pending
+    logger_auto_flush(true); // this flushes too
     assert_eq!(read(&path).lines().count(), 4);
 }
 
@@ -220,7 +220,7 @@ fn every_level_filters_exactly_the_lower_ones() {
 #[test]
 fn messages_are_written_verbatim() {
     let (_turn, path) = start("verbatim");
-    let long = "x".repeat(200_000); // larger than the file buffer
+    let long = "x".repeat(200_000); // bigger than the buffer
     let messages = ["", "{} 100%", "çğış 日本語 🦀", "two\nlines", &long];
     for message in messages {
         fs::write(&path, "").unwrap();
@@ -236,7 +236,7 @@ fn macros_accept_all_format_styles_and_work_as_expressions() {
     let (_turn, path) = start("styles");
     let x = 7;
     log_info!("{x} {} {name:>3} {:?}", 1, "q", name = 2,);
-    let level = "outer"; // must not clash with the macro's own variable
+    let level = "outer"; // the macro has a `level` too
     log!(Level::Info, "{level} {}", level);
     match x {
         7 => log_info!("arm"),
@@ -307,7 +307,7 @@ fn logging_while_a_thread_shuts_down() {
     thread_local!(static LAST: LogOnDrop = const { LogOnDrop });
     let (_turn, path) = start("shutdown");
     thread::spawn(|| {
-        LAST.with(|_| ()); // registered first, so dropped after the logger's own state
+        LAST.with(|_| ()); // used first, so it's dropped last
         log_info!("hello");
     })
     .join()
@@ -344,7 +344,7 @@ fn flush_reports_write_errors_once() {
     assert!(read(&path).ends_with("works again\n"));
 }
 
-/// For example after a crash or a full disk.
+/// Like after a crash or a full disk.
 #[test]
 fn file_that_ends_in_the_middle_of_a_line() {
     let (_turn, path) = start("unfinished");

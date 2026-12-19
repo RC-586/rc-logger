@@ -1,4 +1,4 @@
-//! Failing writes. These need access to the open file to make it fail.
+//! Tests for failing writes. They're in here because they swap the open file.
 
 use super::*;
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ static TURN: Mutex<()> = Mutex::new(());
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 static LOST: AtomicU64 = AtomicU64::new(0);
 
-/// Takes the global logger for one test, logging to `path`.
+/// Holds the global logger while a test runs.
 struct Test {
     path: PathBuf,
     _turn: MutexGuard<'static, ()>,
@@ -20,7 +20,7 @@ impl Test {
         let path = temp(name);
         logger_init(&path, false).unwrap();
         logger_auto_flush(true);
-        let _ = logger_flush(); // forget errors of the previous test
+        let _ = logger_flush(); // clear old errors
         CALLS.store(0, Relaxed);
         LOST.store(0, Relaxed);
         logger_on_error(count);
@@ -44,7 +44,7 @@ fn temp(name: &str) -> PathBuf {
     path
 }
 
-/// Writing to a file that is only open for reading fails on every system.
+/// Makes writes fail by using a read-only file. Works on every OS.
 fn break_file() {
     let exe = std::env::current_exe().unwrap();
     lock(&OUTPUT).file = Some(File::open(exe).unwrap());
@@ -57,7 +57,7 @@ fn count(error: &LoggerError) {
     }
 }
 
-/// The number of lines `logger_flush` reports as lost.
+/// Lost lines according to `logger_flush`.
 fn lost_lines() -> u64 {
     match logger_flush() {
         Err(LoggerError::Write { lost_lines, .. }) => lost_lines,
@@ -73,7 +73,7 @@ fn handler_is_called_once_per_failure_and_again_after_recovery() {
     log_info!("lost");
     assert_eq!((CALLS.load(Relaxed), LOST.load(Relaxed)), (1, 1));
     assert_eq!(lost_lines(), 2);
-    logger_flush().unwrap(); // reported only once
+    logger_flush().unwrap(); // only reported once
 
     logger_init(&test.path, false).unwrap();
     log_info!("works again");
@@ -146,9 +146,9 @@ fn handler_is_not_called_inside_itself() {
     fn handler(error: &LoggerError) {
         count(error);
         if CALLS.load(Relaxed) >= 20 {
-            return; // would otherwise overflow the stack
+            return; // stop before the stack overflows
         }
-        // A backup file that fails as well.
+        // The backup is broken too.
         logger_init(temp("broken-backup"), false).unwrap();
         break_file();
         log_warn!("lost too");
@@ -165,7 +165,7 @@ fn handler_is_not_called_inside_itself() {
         "the inner failure is still reported by flush"
     );
 
-    // Later failures reach the handler as usual.
+    // The handler still works after that.
     logger_on_error(count);
     logger_init(&test.path, false).unwrap();
     break_file();
@@ -231,7 +231,7 @@ fn failed_init_keeps_everything() {
     logger_flush().unwrap();
     assert!(test.text().ends_with("next\n") && test.text().lines().count() == 2);
 
-    // Unreported errors and the handler are kept too.
+    // Same for errors nobody asked for yet, and the handler.
     break_file();
     log_info!("lost");
     assert_eq!(CALLS.load(Relaxed), 0, "buffered");
@@ -262,7 +262,7 @@ fn full_buffer_is_written_without_a_flush() {
 
     log_info!("rest");
     assert_eq!(test.text(), text, "buffered again");
-    log_info!("{}", "y".repeat(3 * BUFFER)); // larger than the whole buffer
+    log_info!("{}", "y".repeat(3 * BUFFER)); // bigger than the buffer
     logger_flush().unwrap();
     assert!(test.text().contains(": rest\n") && test.text().ends_with("y\n"));
     let kept = lock(&PENDING).lines.capacity() + lock(&OUTPUT).batch.capacity();
@@ -275,7 +275,7 @@ fn full_buffer_that_cannot_be_written_stays_bounded() {
     logger_auto_flush(false);
     break_file();
     let message = "x".repeat(100);
-    (0..10_000).for_each(|_| log_info!("{message}")); // more than 1 MB
+    (0..10_000).for_each(|_| log_info!("{message}")); // over 1 MB
     assert_eq!(CALLS.load(Relaxed), 1);
     assert!(lock(&PENDING).lines.len() < BUFFER);
     assert_eq!(lost_lines(), 10_000);

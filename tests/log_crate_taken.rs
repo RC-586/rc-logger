@@ -1,4 +1,4 @@
-//! Another logger was installed first.
+//! What happens if someone else already took the `log` crate.
 
 use rc_logger::*;
 
@@ -17,7 +17,7 @@ fn init_fails_and_changes_nothing() {
     let path = std::env::temp_dir().join(format!("rc-logger-{}-taken.log", std::process::id()));
     let _ = std::fs::remove_file(&path);
 
-    // A file that cannot be opened must not claim the `log` crate.
+    // If the file can't be opened, log should still be free.
     let error = logger_init(path.join("not-a-dir").join("x.log"), false).unwrap_err();
     assert!(matches!(error, LoggerError::Open { .. }), "{error}");
     log::set_logger(&Other).expect("still free");

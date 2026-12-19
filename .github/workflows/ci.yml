@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
-        rust: ["1.85", stable] # 1.85 is the rust-version in Cargo.toml
+        rust: ["1.85", stable] # 1.85 is the oldest we support, see Cargo.toml
     runs-on: ${{ matrix.os }}
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.rust }}

@@ -1,9 +1,9 @@
-//! A simple, fast, thread-safe logger.
+//! Small thread-safe logger. Writes to a file, and to the console if you want.
 //!
 //! ```no_run
 //! use rc_logger::*;
 //!
-//! logger_init("app.log", true)?; // true: also print to the console (stderr)
+//! logger_init("app.log", true)?; // true = print to stderr too
 //! logger_set_level(Level::Debug);
 //!
 //! log_info!("listening on port {}", 8080);
@@ -11,13 +11,13 @@
 //! # std::io::Result::Ok(())
 //! ```
 //!
-//! Output: `[INFO 2026-01-31 14:05:09.123456] (src/main.rs:6): listening on port 8080`
+//! This writes `[INFO 2026-01-31 14:05:09.123456] (src/main.rs:6): listening on port 8080`
 //!
-//! Every line reaches the file immediately by default. For much higher
-//! throughput call `logger_auto_flush(false)`: lines are then written when the
-//! buffer is full, on [`logger_flush`], and when `main` ends.
+//! By default each line goes to the file right away. `logger_auto_flush(false)`
+//! buffers them instead, which is a lot faster. The buffer is written when it's
+//! full, when you call [`logger_flush`], and when `main` ends.
 //!
-//! The optional `log` feature also receives the messages of the `log` crate.
+//! Turn on the `log` feature to also get messages from the `log` crate.
 
 #[cfg(feature = "log")]
 mod bridge;
@@ -39,21 +39,21 @@ use std::sync::atomic::{
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// How important a message is, from `Trace` (lowest) to `Fatal`.
+/// Log levels, lowest to highest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Level {
-    /// Step by step details.
+    /// Very detailed, every small step.
     Trace,
-    /// Details for developers.
+    /// Useful while debugging.
     Debug,
-    /// Normal events.
+    /// Normal stuff.
     Info,
-    /// Something unexpected that the program can handle.
+    /// Odd, but the program can deal with it.
     Warn,
-    /// Something failed.
+    /// Something went wrong.
     Error,
-    /// The program cannot go on.
+    /// The program can't continue.
     Fatal,
 }
 
@@ -67,7 +67,7 @@ impl Level {
         Level::Fatal,
     ];
 
-    /// The name as it appears in the file, such as `"INFO"`.
+    /// Level name as written in the log, like `"INFO"`.
     pub fn as_str(self) -> &'static str {
         match self {
             Level::Trace => "TRACE",
@@ -80,37 +80,37 @@ impl Level {
     }
 }
 
-/// The timestamp's layout; also holds its place in a line until it is known.
+/// Timestamp placeholder. Gets overwritten with the real time.
 const STAMP: &[u8; 26] = b"0000-00-00 00:00:00.000000";
-/// Pending lines are written once they take up this much.
+/// Write the pending lines once there are this many bytes.
 const BUFFER: usize = 64 * 1024;
-/// How often a thread tries to take a lock, and how long it pauses in between,
-/// before it sleeps. Measured with 1 to 64 threads; in total about 25 us.
+/// Lock attempts before going to sleep, and `spin_loop` calls between them.
+/// About 25 us in total. Picked by benchmarking 1 to 64 threads.
 const SPINS: u32 = 25;
 const PAUSE: u32 = 64;
 
-/// Lines that are not written yet. Only ever locked for a moment.
+/// Lines waiting to be written. Keep this lock short.
 struct Pending {
     lines: Vec<u8>,
-    /// Number of lines ever added.
+    /// Total lines added so far.
     added: u64,
-    /// The last timestamp. Its part up to the seconds is only rebuilt when
-    /// `second` (since the Unix epoch) changes.
+    /// Last timestamp. Date and time are only redone when `second` (unix time)
+    /// changes, the microseconds every time.
     stamp: [u8; STAMP.len()],
     second: Option<u64>,
 }
 
-/// Where lines go. Locked during writes, while other threads add to `PENDING`.
+/// The log file. Locked while writing, other threads can still add to `PENDING`.
 struct Output {
     file: Option<File>,
-    /// Swapped with `Pending::lines`, so that both allocations are reused.
+    /// Gets swapped with `Pending::lines` so neither has to be reallocated.
     batch: Vec<u8>,
-    /// The first write error since the last `logger_flush`, and all lines lost.
+    /// First error since the last `logger_flush`, and how many lines were lost.
     error: Option<io::Error>,
     lost_lines: u64,
-    /// Whether the last write failed.
+    /// Did the last write fail?
     failing: bool,
-    /// Whether the file ends in the middle of a line, after a partial write.
+    /// Does the file end with half a line?
     torn: bool,
     on_error: Option<fn(&LoggerError)>,
 }
@@ -119,11 +119,11 @@ static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 static AUTO_FLUSH: AtomicBool = AtomicBool::new(true);
 static CONSOLE: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
-/// Number of lines ever written. Only changed while `OUTPUT` is locked.
+/// Total lines written so far. Only change it while holding `OUTPUT`.
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 
-// Locks are always taken in this order: stderr, OUTPUT, PENDING. Stderr comes
-// first because the program may hold its lock while it logs.
+// Lock order: stderr, OUTPUT, PENDING. Anything else can deadlock. stderr is first
+// because the caller might already be holding it.
 static OUTPUT: Mutex<Output> = Mutex::new(Output {
     file: None,
     batch: Vec::new(),
@@ -141,14 +141,13 @@ static PENDING: Mutex<Pending> = Mutex::new(Pending {
 });
 
 thread_local! {
-    /// Reused for building each line.
+    /// Line buffer, reused between calls.
     static LINE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
-/// Locks `mutex`, or returns `None` as soon as `done` is true.
+/// Locks `mutex`, or gives up with `None` once `done` is true.
 ///
-/// Locks are held so briefly that going to sleep and being woken up would take
-/// longer than the wait, so this keeps trying for a moment before it sleeps.
+/// Spins a bit first. Sleeping and waking up usually costs more than the wait.
 fn lock_unless<T>(
     mutex: &'static Mutex<T>,
     done: impl Fn() -> bool,
@@ -179,19 +178,20 @@ fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
     }
 }
 
-/// Starts logging to `file` (appending, created if missing) and, if `console`
-/// is true, to stderr. Calling it again switches to the new file. Messages
-/// logged before the first call are dropped.
+/// Starts logging to `file`, and to stderr if `console` is true.
 ///
-/// With the `log` feature, the first call also connects the `log` crate.
+/// The file is created if needed and always appended to. Call it again to switch to
+/// another file. Anything logged before the first call is dropped.
+///
+/// With the `log` feature, the first call also hooks up the `log` crate.
 ///
 /// # Errors
 ///
-/// [`LoggerError::Open`] if the file cannot be opened; its folder must exist.
-/// [`LoggerError::LogCrateTaken`] if another logger already receives the messages of
-/// the `log` crate; `file` may have been created by then.
+/// [`LoggerError::Open`] if the file can't be opened. The folder has to exist already.
+/// [`LoggerError::LogCrateTaken`] if the `log` crate already has another logger. The
+/// file may have been created at that point.
 ///
-/// Either way nothing else changes: a logger that was already running continues.
+/// If the logger was already running, it just keeps going with the old file.
 ///
 /// # Examples
 ///
@@ -218,7 +218,7 @@ pub fn logger_init(file: impl AsRef<Path>, console: bool) -> Result<(), LoggerEr
     if first {
         bridge::install()?;
     }
-    let failure = output.write_pending(stderr); // these belong to the previous file
+    let failure = output.write_pending(stderr); // still for the old file
     output.torn = ends_mid_line(&file, path);
     output.file = Some(file);
     output.failing = false;
@@ -235,33 +235,32 @@ pub fn logger_init(file: impl AsRef<Path>, console: bool) -> Result<(), LoggerEr
     Ok(())
 }
 
-/// Calls `handler` when writing to the file starts to fail, for example because the
-/// disk is full. Log macros cannot return errors, so this is the way to hear about
-/// them at once.
+/// Calls `handler` when writing to the file fails, e.g. because the disk is full.
+/// The log macros can't return an error, so use this if you want to know right away.
 ///
-/// What happens when writing fails:
+/// When a write fails:
 ///
-/// 1. The lines of that write are lost and `handler` is called.
-/// 2. While writing keeps failing, more lines are lost, but `handler` is not called
-///    again. [`logger_flush`] reports how many were lost in total.
-/// 3. Every write tries the file again, so logging continues by itself as soon as
-///    writing is possible. Lost lines are not repeated.
-/// 4. If writing fails again after that, `handler` is called again. The same goes for
-///    a failure after a successful [`logger_init`].
+/// 1. The lines in that write are lost and `handler` is called.
+/// 2. If the next writes fail too, those lines are also lost but `handler` isn't
+///    called again. [`logger_flush`] tells you the total.
+/// 3. Each write tries the file again, so logging picks up again once it works. Lost
+///    lines don't come back.
+/// 4. The next failure after a good write, or after a successful [`logger_init`],
+///    calls `handler` again.
 ///
-/// With buffering, a write only happens when the buffer is written, so `handler` is
-/// called then, and not by the log macro whose line is lost.
+/// If you use buffering, errors only show up when the buffer is written, not when the
+/// line is logged.
 ///
-/// The handler runs on the thread whose write failed. It may log and call every
-/// function of this crate. It is never called inside itself. It should not panic: the
-/// panic would continue in the code that was logging.
+/// `handler` runs on the thread that hit the error. You can log in it and call
+/// anything from this crate, it won't be called recursively. Don't panic in it, the
+/// panic would end up in whatever code was logging.
 ///
-/// There is one handler; setting another one replaces it. Failed writes to the
-/// console are not reported.
+/// Only one handler can be set, a new one replaces the old one. Console errors are
+/// ignored.
 ///
 /// # Examples
 ///
-/// Switching to another file:
+/// Switch to a backup file:
 ///
 /// ```no_run
 /// # use rc_logger::*;
@@ -276,7 +275,7 @@ pub fn logger_on_error(handler: fn(&LoggerError)) {
     lock(&OUTPUT).on_error = Some(handler);
 }
 
-/// Sets the minimum level: messages below it are not logged. The default is `Info`.
+/// Sets the minimum level. Anything below it is skipped. Default is `Info`.
 ///
 /// ```
 /// # use rc_logger::*;
@@ -293,15 +292,14 @@ pub fn logger_set_level(level: Level) {
     }
 }
 
-/// The current minimum level.
+/// Returns the minimum level.
 pub fn logger_get_level() -> Level {
     Level::ALL[LEVEL.load(Relaxed) as usize]
 }
 
-/// Whether messages of `level` pass the current level.
+/// Would a message with this level be logged?
 ///
-/// The log macros check this themselves. It is useful to skip extra work that is only
-/// needed for a message:
+/// The macros already check this. Use it to skip work you only do for logging:
 ///
 /// ```
 /// # use rc_logger::*;
@@ -316,14 +314,13 @@ pub fn logger_is_enabled(level: Level) -> bool {
     level as u8 >= LEVEL.load(Relaxed)
 }
 
-/// Chooses whether every line is written before the log call returns (the
-/// default) or buffered. `Error` and `Fatal` lines are always written
-/// immediately, and so is everything while console output is on.
+/// `true` (default) writes every line before the log call returns, `false` buffers.
+/// `Error` and `Fatal` are never buffered, and nothing is while the console is on.
 ///
-/// Buffered lines are written when 64 KiB have collected, on [`logger_flush`], and
-/// when `main` returns or panics. They are lost if the program is killed or aborts,
-/// which includes panics with `panic = "abort"`. On Windows, they are also lost on
-/// `std::process::exit`, so call [`logger_flush`] before it.
+/// The buffer is written at 64 KiB, on [`logger_flush`], and when `main` returns or
+/// panics. You lose it if the program is killed or aborts (so also with
+/// `panic = "abort"`). On Windows `std::process::exit` loses it too, so call
+/// [`logger_flush`] first.
 pub fn logger_auto_flush(enabled: bool) {
     AUTO_FLUSH.store(enabled, Relaxed);
     if enabled {
@@ -331,12 +328,12 @@ pub fn logger_auto_flush(enabled: bool) {
     }
 }
 
-/// Writes buffered lines to the file.
+/// Writes everything in the buffer to the file.
 ///
 /// # Errors
 ///
-/// [`LoggerError::Write`] if this or any earlier write since the last call failed.
-/// Each failure is reported once, so the next call succeeds if no other write failed.
+/// [`LoggerError::Write`] if this write failed, or any other one since the last call.
+/// You get each failure only once.
 ///
 /// # Examples
 ///
@@ -361,12 +358,12 @@ pub fn logger_flush() -> Result<(), LoggerError> {
 }
 
 extern "C" fn flush_at_exit() {
-    // Console output is never buffered, so there is nothing left to write.
+    // Nothing is buffered when the console is on.
     if CONSOLE.load(Relaxed) {
         return;
     }
-    // Never hang here: if the process is being torn down, a thread may have been
-    // killed while it held a lock.
+    // Don't block here. A thread could have been killed while holding a lock, and then
+    // we'd hang on exit.
     for _ in 0..100 {
         if OUTPUT.try_lock().is_ok() && PENDING.try_lock().is_ok() {
             write_up_to(u64::MAX);
@@ -376,8 +373,8 @@ extern "C" fn flush_at_exit() {
     }
 }
 
-/// Returns once line number `line` is written. Often another thread has already
-/// written it together with its own line.
+/// Makes sure line number `line` is written. Another thread may have done it already
+/// along with its own.
 fn write_up_to(line: u64) {
     let stderr = CONSOLE.load(Relaxed).then(|| io::stderr().lock());
     let Some(mut output) = lock_unless(&OUTPUT, || WRITTEN.load(Acquire) >= line) else {
@@ -388,10 +385,10 @@ fn write_up_to(line: u64) {
     report(failure);
 }
 
-/// A failed write and the handler to tell about it.
+/// Handler to call, and the error to pass to it.
 type Failure = Option<(fn(&LoggerError), LoggerError)>;
 
-/// Must be called without holding a lock, because the handler may log.
+/// Don't call this with a lock held, the handler might log.
 fn report(failure: Failure) {
     thread_local!(static REPORTING: Cell<bool> = const { Cell::new(false) });
     struct Reset;
@@ -402,9 +399,9 @@ fn report(failure: Failure) {
     }
 
     if let Some((handler, error)) = failure {
-        // A handler whose own logging fails must not be called inside itself.
+        // The handler might log and fail again, don't recurse.
         if !REPORTING.replace(true) {
-            let _reset = Reset; // also if the handler panics
+            let _reset = Reset; // runs on panic too
             handler(&error);
         }
     }
@@ -437,15 +434,15 @@ impl Output {
         }
         WRITTEN.store(added, Release);
         self.batch.clear();
-        self.batch.shrink_to(2 * BUFFER); // do not keep the memory of a huge message
+        self.batch.shrink_to(2 * BUFFER); // in case there was a huge message
         failure
     }
 }
 
-/// Whether an existing file stops in the middle of a line, for example after a crash
-/// or a full disk. If it cannot be read, assumes that it does not.
+/// Does the file end with half a line, e.g. after a crash or a full disk? If we can't
+/// read it, assume it doesn't.
 fn ends_mid_line(file: &File, path: &Path) -> bool {
-    // Only look at regular files: reading from a pipe or a device could block.
+    // Regular files only, reading a pipe or device could block.
     if !file
         .metadata()
         .is_ok_and(|data| data.is_file() && data.len() > 0)
@@ -453,7 +450,7 @@ fn ends_mid_line(file: &File, path: &Path) -> bool {
         return false;
     }
     let last_byte = || -> io::Result<u8> {
-        let mut file = File::open(path)?; // `file` is only open for writing
+        let mut file = File::open(path)?; // the other handle can't read
         file.seek(SeekFrom::End(-1))?;
         let mut byte = [0];
         file.read_exact(&mut byte)?;
@@ -462,8 +459,8 @@ fn ends_mid_line(file: &File, path: &Path) -> bool {
     last_byte().is_ok_and(|byte| byte != b'\n')
 }
 
-/// Like `write_all`, but if an earlier write stopped in the middle of a line, this
-/// ends that line first, so that it does not spoil the next one.
+/// `write_all`, but finishes a half-written line first so the next one doesn't get
+/// glued to it.
 fn write_lines(file: &mut File, lines: &[u8], torn: &mut bool) -> io::Result<()> {
     if *torn {
         file.write_all(b"\n")?;
@@ -484,7 +481,7 @@ fn write_lines(file: &mut File, lines: &[u8], torn: &mut bool) -> io::Result<()>
     Ok(())
 }
 
-/// `io::Error` is not `Clone`.
+/// `io::Error` doesn't implement `Clone`.
 fn copy_error(error: &io::Error) -> io::Error {
     match error.raw_os_error() {
         Some(code) => io::Error::from_raw_os_error(code),
@@ -493,7 +490,7 @@ fn copy_error(error: &io::Error) -> io::Error {
 }
 
 impl Pending {
-    /// Adds `line` with the current time at `stamp_at`.
+    /// Puts the current time into `line` at `stamp_at` and queues it.
     fn add(&mut self, line: &mut [u8], stamp_at: usize) {
         self.update_stamp();
         line[stamp_at..][..STAMP.len()].copy_from_slice(&self.stamp);
@@ -519,7 +516,7 @@ impl Pending {
     }
 }
 
-/// Fills `digits` with `number`, padded with zeros.
+/// Writes `number` into `digits`, zero padded.
 fn put_number(digits: &mut [u8], mut number: u32) {
     for digit in digits.iter_mut().rev() {
         *digit = b'0' + (number % 10) as u8;
@@ -527,7 +524,7 @@ fn put_number(digits: &mut [u8], mut number: u32) {
     }
 }
 
-/// `location` is `"] (file:line): "`, put together at compile time by [`log!`].
+/// `location` is `"] (file:line): "`. [`log!`] builds it at compile time.
 #[doc(hidden)]
 #[inline(never)]
 pub fn __log(level: Level, location: &'static str, message: fmt::Arguments) {
@@ -536,15 +533,14 @@ pub fn __log(level: Level, location: &'static str, message: fmt::Arguments) {
     });
 }
 
-/// `add_location` adds `"] (file:line): "`.
+/// `add_location` appends the `"] (file:line): "` part.
 #[inline]
 fn write_line(level: Level, message: fmt::Arguments, add_location: impl FnOnce(&mut Vec<u8>)) {
     if !STARTED.load(Acquire) {
         return;
     }
-    // The line is built before locking, so threads only wait for each other
-    // while it is copied, and a Display impl may be slow, panic, or log itself.
-    // The time is filled in under the lock to keep the file in order.
+    // Format before locking. It keeps the lock short, and a Display impl can be slow,
+    // panic or even log. The time is set later under the lock, so lines stay in order.
     let mut line = LINE.try_with(Cell::take).unwrap_or_default();
     line.clear();
     line.push(b'[');
@@ -565,7 +561,7 @@ fn write_line(level: Level, message: fmt::Arguments, add_location: impl FnOnce(&
     let full = pending.lines.len() >= BUFFER;
     drop(pending);
 
-    line.shrink_to(BUFFER); // do not hold on to the memory of a huge message
+    line.shrink_to(BUFFER); // don't keep a huge buffer around
     let _ = LINE.try_with(|cell| cell.set(line));
 
     if full || level >= Level::Error || AUTO_FLUSH.load(Relaxed) || CONSOLE.load(Relaxed) {
@@ -573,8 +569,7 @@ fn write_line(level: Level, message: fmt::Arguments, add_location: impl FnOnce(&
     }
 }
 
-/// Logs at a level chosen at run time. Arguments are only evaluated if the level is
-/// enabled.
+/// Logs with the given level. The arguments aren't evaluated if the level is off.
 ///
 /// ```
 /// # use rc_logger::*;
@@ -596,43 +591,43 @@ macro_rules! log {
     }};
 }
 
-/// Logs at [`Level::Trace`].
+/// Logs with [`Level::Trace`].
 #[macro_export]
 macro_rules! log_trace {
     ($($arg:tt)+) => { $crate::log!($crate::Level::Trace, $($arg)+) };
 }
 
-/// Logs at [`Level::Debug`].
+/// Logs with [`Level::Debug`].
 #[macro_export]
 macro_rules! log_debug {
     ($($arg:tt)+) => { $crate::log!($crate::Level::Debug, $($arg)+) };
 }
 
-/// Logs at [`Level::Info`].
+/// Logs with [`Level::Info`].
 #[macro_export]
 macro_rules! log_info {
     ($($arg:tt)+) => { $crate::log!($crate::Level::Info, $($arg)+) };
 }
 
-/// Logs at [`Level::Warn`].
+/// Logs with [`Level::Warn`].
 #[macro_export]
 macro_rules! log_warn {
     ($($arg:tt)+) => { $crate::log!($crate::Level::Warn, $($arg)+) };
 }
 
-/// Logs at [`Level::Error`].
+/// Logs with [`Level::Error`].
 #[macro_export]
 macro_rules! log_error {
     ($($arg:tt)+) => { $crate::log!($crate::Level::Error, $($arg)+) };
 }
 
-/// Logs at [`Level::Fatal`]. Only logs; it does not exit the program.
+/// Logs with [`Level::Fatal`]. Doesn't exit the program.
 #[macro_export]
 macro_rules! log_fatal {
     ($($arg:tt)+) => { $crate::log!($crate::Level::Fatal, $($arg)+) };
 }
 
-/// Compiles the README's examples as part of `cargo test`.
+/// So `cargo test` also checks the code in the README.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;

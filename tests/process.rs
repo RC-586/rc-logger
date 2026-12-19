@@ -1,5 +1,4 @@
-//! Behaviour that involves the whole process. Each case runs in a child process
-//! whose `main` is the case itself.
+//! Tests that need a whole process. Each case runs as the `main` of a child.
 
 use rc_logger::*;
 use std::io::{Write, stderr};
@@ -26,7 +25,7 @@ fn main() {
         };
     }
 
-    // Buffered lines reach the file when `main` returns or panics.
+    // The buffer should be written when main returns or panics.
     let (status, text) = run("return");
     assert!(status.success());
     assert_eq!(text.lines().count(), 10, "lines after main returned");
@@ -52,7 +51,7 @@ fn main() {
 fn run(case: &str) -> (ExitStatus, String) {
     let name = format!("rc-logger-{}-{case}.log", std::process::id());
     let path = std::env::temp_dir().join(name);
-    let _ = std::fs::remove_file(&path); // process ids are reused
+    let _ = std::fs::remove_file(&path); // pids get reused
     let status = Command::new(std::env::current_exe().unwrap())
         .env(CASE, case)
         .env(PATH, &path)
@@ -70,8 +69,8 @@ fn buffered_lines(path: &Path) {
     (0..10).for_each(|i| log_info!("line {i}"));
 }
 
-/// A thread panics: the hook logs, a destructor logs while unwinding, `main` goes on.
-/// Nothing calls `logger_flush`.
+/// A thread panics. The panic hook logs, a drop logs during the unwind, then main
+/// continues. No `logger_flush` anywhere.
 fn log_while_unwinding(path: &Path) {
     struct LogOnDrop;
     impl Drop for LogOnDrop {
@@ -92,7 +91,7 @@ fn log_while_unwinding(path: &Path) {
     log_info!("after");
 }
 
-/// One thread logs while it holds the stderr lock, others log normally.
+/// One thread holds the stderr lock while logging, the others just log.
 fn log_while_holding_stderr(path: &Path) {
     thread::spawn(|| {
         thread::sleep(Duration::from_secs(10));

@@ -12,7 +12,7 @@ repository = "https://github.com/RC-586/rc-logger"
 include = ["/src", "/tests", "/examples", "/benches", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
 [features]
-# Also receive the messages of the `log` crate.
+# Also log messages from the `log` crate.
 log = ["dep:log"]
 
 [package.metadata.docs.rs]
@@ -21,7 +21,7 @@ all-features = true
 [dependencies]
 log = { version = "0.4", optional = true }
 
-# Local time; on Windows the logger calls the system directly.
+# For local time. Windows doesn't need a crate for that.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -34,11 +34,11 @@ harness = false
 
 [[test]]
 name = "process"
-harness = false # needs a real `main` to return from
+harness = false # needs its own main
 
 [[test]]
 name = "recovery"
-harness = false # see the file
+harness = false # the file says why
 
 [[test]]
 name = "log_crate"

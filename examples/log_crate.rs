@@ -1,5 +1,5 @@
-//! Receives messages that libraries send through the `log` crate.
-//! Run with `cargo run --example log_crate --features log`.
+//! Get messages from libraries that use the `log` crate.
+//! Run it with `cargo run --example log_crate --features log`.
 
 use rc_logger::*;
 

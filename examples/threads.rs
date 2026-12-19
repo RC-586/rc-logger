@@ -1,4 +1,4 @@
-//! Logging from several threads needs no setup: lines never mix.
+//! Logging from multiple threads. No setup needed, lines don't get mixed up.
 
 use rc_logger::*;
 use std::thread;

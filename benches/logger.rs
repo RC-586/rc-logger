@@ -1,4 +1,4 @@
-//! Run with `cargo bench`. Prints the median and best time per line.
+//! `cargo bench` prints the median and best time per line.
 
 use rc_logger::*;
 use std::hint::black_box;
@@ -7,7 +7,7 @@ use std::time::Instant;
 
 const ROUNDS: usize = 7;
 
-/// Times `lines` calls of `log`, split over `threads`, including the final flush.
+/// Calls `log` `lines` times, split between `threads`. The flush at the end counts too.
 fn bench(name: &str, threads: usize, lines: usize, log: impl Fn(usize) + Sync) {
     let mut times: Vec<f64> = (0..ROUNDS)
         .map(|_| {
